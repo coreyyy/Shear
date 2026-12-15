@@ -29,17 +29,18 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shear_domain::{
-    AvailableEncoders, CompatibilityFix, ContainerFormat, CutAccuracy, CutMode, CutWarning,
-    DEFAULT_WAVEFORM_CAP_BYTES, ExportMode, ExportSpeed, FilmstripLayout, FrameEntry, FrameIndex,
-    FrameRateCap, IssueSeverity, JobGen, MediaIndex, MergeClipEntry, MergeCompatibility,
-    OutputPolicy, PeakPyramid, PinSnapConfig, PinSnapKind, PlanError, PlaybackSpeed, PreviewAction,
-    QualityLevel, RequestedRange, ResolutionCap, ResolvedAudioPlan, RulerHit, SIZE_LIMIT_LADDER_MB,
-    SafeCutRange, SpeedAudioPolicy, StreamIndex, StreamInfo, StreamKind, ThumbKey,
-    TimelineViewport, TranscodeAudioMode, TranscodeConfig, TranscodePlan, TrimmerHit, UndoStack,
-    VideoCodecChoice, absolute_long_path, align_range_to_lossless_boundaries, build_export_plan,
-    chapters_to_frame_ranges, check_lossless_export_compatibility, check_merge_compatibility,
-    compute_filmstrip_layout, compute_ruler_keyframe_ticks, effective_export_streams,
-    export_output_paths, find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer,
+    AvailableEncoders, CompatibilityFix, ContainerFormat, CutAccuracy, CutEdge, CutMode,
+    CutWarning, DEFAULT_WAVEFORM_CAP_BYTES, ExportMode, ExportSpeed, FilmstripLayout, FrameEntry,
+    FrameIndex, FrameRateCap, IssueSeverity, JobGen, MediaIndex, MergeClipEntry,
+    MergeCompatibility, OutputPolicy, PeakPyramid, PinSnapConfig, PinSnapKind, PlanError,
+    PlaybackSpeed, PreviewAction, QualityLevel, RequestedRange, ResolutionCap, ResolvedAudioPlan,
+    RulerHit, SIZE_LIMIT_LADDER_MB, SafeCutRange, SnapTargets, SpeedAudioPolicy, StreamIndex,
+    StreamInfo, StreamKind, ThumbKey, TimelineViewport, TranscodeAudioMode, TranscodeConfig,
+    TranscodePlan, TrimmerHit, UndoStack, VideoCodecChoice, absolute_long_path,
+    align_range_to_lossless_boundaries, build_export_plan, chapters_to_frame_ranges,
+    check_lossless_export_compatibility, check_merge_compatibility, compute_filmstrip_layout,
+    compute_ruler_keyframe_ticks, effective_export_streams, export_output_paths,
+    find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer, lossless_edge_snap_frames,
     merge_output_label, merge_uses_lossless_flac_reencode, paths_collide, plan_new_segment_at,
     plan_transcode, resolve_pixel_snap, resolve_safe_cut, smallest_fitting_limit_mb,
     split_segment_output_path, step_preview_playback_from, suggest_merge_container,
@@ -732,12 +733,22 @@ fn editable_history(
     (!blocked).then_some(stack)
 }
 
-fn split_at_frame(snap: &mut EditSnapshot, frame: FrameIndex) {
-    if !snap.split_segment_at(snap.active_segment, frame)
-        && let Some(idx) = snap
-            .segments
-            .iter()
-            .position(|s| frame > s.start && frame < s.end)
+fn can_split_segment_at(
+    snap: &EditSnapshot,
+    idx: usize,
+    frame: FrameIndex,
+    first_keyframe: FrameIndex,
+) -> bool {
+    snap.segments.get(idx).is_some_and(|seg| {
+        frame.0 > seg.start.0 && frame.0.saturating_add(1) < seg.end.0 && frame > first_keyframe
+    })
+}
+
+fn split_at_frame(snap: &mut EditSnapshot, frame: FrameIndex, first_keyframe: FrameIndex) {
+    if can_split_segment_at(snap, snap.active_segment, frame, first_keyframe) {
+        snap.split_segment_at(snap.active_segment, frame);
+    } else if let Some(idx) =
+        (0..snap.segments.len()).find(|&idx| can_split_segment_at(snap, idx, frame, first_keyframe))
     {
         snap.split_segment_at(idx, frame);
     }
@@ -821,15 +832,11 @@ fn compute_all_aligned_segments(
     index: &MediaIndex,
     snap: &EditSnapshot,
 ) -> Option<Vec<(usize, RequestedRange)>> {
-    let mut working = snap.clone();
-    let mut updates = Vec::new();
-    for idx in 0..working.segments.len() {
-        if let Some(aligned) = compute_aligned_segment_range(index, &working, idx) {
-            working.segments[idx].start = aligned.start();
-            working.segments[idx].end = aligned.end();
-            updates.push((idx, aligned));
-        }
-    }
+    let updates: Vec<(usize, RequestedRange)> = (0..snap.segments.len())
+        .filter_map(|idx| {
+            compute_aligned_segment_range(index, snap, idx).map(|aligned| (idx, aligned))
+        })
+        .collect();
     (!updates.is_empty()).then_some(updates)
 }
 
@@ -3007,6 +3014,7 @@ fn build_context_menu_items(
     target: ContextMenuTarget,
     snap: &EditSnapshot,
     frame_count: usize,
+    first_keyframe: FrameIndex,
     is_previewing_export: bool,
     can_snapshot: bool,
     can_align_exact: bool,
@@ -3044,10 +3052,7 @@ fn build_context_menu_items(
             ]
         }
         ContextMenuTarget::Clip { idx, frame } => {
-            let can_split = snap
-                .segments
-                .get(idx)
-                .is_some_and(|s| frame.0 > s.start.0 && frame.0.saturating_add(1) < s.end.0);
+            let can_split = can_split_segment_at(snap, idx, frame, first_keyframe);
             let mut items = vec![
                 menu_cmd(MENU_SPLIT_HERE, "Split clip here", Some("S"), can_split),
                 menu_cmd(MENU_PREVIEW_CLIP, "Preview this clip", None, true),
@@ -3194,8 +3199,12 @@ fn segment_boundary_shifts(index: &MediaIndex, seg: &SafeCutRange) -> (bool, boo
     let eff_e = index.boundary_pts(seg.effective_end).to_seconds();
     let pre_roll_sec = (req_s - eff_s).max(0.0);
     let tail_sec = (eff_e - req_e).max(0.0);
-    let start_shifted =
-        seg.effective_start != seg.requested.start() && pre_roll_sec > EXACT_BOUNDARY_EPS_SEC;
+    let start_shifted = (seg.effective_start != seg.requested.start()
+        && (req_s - eff_s).abs() > EXACT_BOUNDARY_EPS_SEC)
+        || seg
+            .warnings
+            .iter()
+            .any(|w| matches!(w, CutWarning::StartSnappedLater { .. }));
     let end_shifted = seg.effective_end != seg.requested.end() && tail_sec > EXACT_BOUNDARY_EPS_SEC;
     (start_shifted, end_shifted, pre_roll_sec, tail_sec)
 }
@@ -4256,6 +4265,7 @@ struct ShearApp {
     waveform_cache_bars: Arc<Vec<(f32, f32, f32)>>,
 
     inspector_open: bool,
+    snap_to_keyframes: bool,
     inspector: InspectorState,
     export_mode: ExportMode,
     transcode_config: TranscodeConfig,
@@ -4518,6 +4528,7 @@ impl ShearApp {
             waveform_cache_key: (0, 0, 0, 0),
             waveform_cache_bars: Arc::new(Vec::new()),
             inspector_open: prefs.inspector_open,
+            snap_to_keyframes: prefs.snap_to_keyframes,
             inspector: InspectorState::new(InspectorTab::Segments),
             export_mode: ExportMode::Lossless,
             transcode_config: TranscodeConfig::default(),
@@ -5128,6 +5139,7 @@ impl ShearApp {
             window_width: self.saved_window_size.0,
             window_height: self.saved_window_size.1,
             inspector_open: self.inspector_open,
+            snap_to_keyframes: self.snap_to_keyframes,
         }
         .clamped()
     }
@@ -6519,8 +6531,15 @@ impl ShearApp {
         )
     }
 
+    fn first_keyframe(&self) -> FrameIndex {
+        self.media
+            .as_ref()
+            .and_then(|m| m.index.keyframes().first().copied())
+            .unwrap_or(FrameIndex(0))
+    }
+
     fn align_segment_to_exact_lossless(&mut self, idx: usize) -> bool {
-        if self.edits_blocked() {
+        if self.edits_blocked() || !self.export_mode.is_keyframe_constrained() {
             return false;
         }
         let aligned = self
@@ -6544,6 +6563,9 @@ impl ShearApp {
     }
 
     fn can_align_any_segment_to_keyframes(&self) -> bool {
+        if !self.export_mode.is_keyframe_constrained() {
+            return false;
+        }
         self.media
             .as_ref()
             .zip(self.effective_snapshot().as_ref())
@@ -6552,7 +6574,7 @@ impl ShearApp {
     }
 
     fn align_active_or_all_to_keyframes(&mut self) -> bool {
-        if self.edits_blocked() {
+        if self.edits_blocked() || !self.export_mode.is_keyframe_constrained() {
             return false;
         }
         let updates = self
@@ -6587,7 +6609,8 @@ impl ShearApp {
 
     fn split_at_playhead(&mut self) {
         let cur = self.current_frame_index();
-        if self.push_edit(|snap, _| split_at_frame(snap, cur)) {
+        let first_kf = self.first_keyframe();
+        if self.push_edit(|snap, _| split_at_frame(snap, cur, first_kf)) {
             self.disarm_replace_if_invalid();
         }
     }
@@ -6596,11 +6619,11 @@ impl ShearApp {
         if self.edits_blocked() {
             return;
         }
+        let first_kf = self.first_keyframe();
         let can_split = self
             .undo_stack
             .as_ref()
-            .and_then(|s| s.current().segments.get(idx))
-            .is_some_and(|seg| frame.0 > seg.start.0 && frame.0.saturating_add(1) < seg.end.0);
+            .is_some_and(|s| can_split_segment_at(s.current(), idx, frame, first_kf));
         if !can_split {
             return;
         }
@@ -6722,10 +6745,17 @@ impl ShearApp {
                 }
                 _ => false,
             };
+        let first_keyframe = media
+            .index
+            .keyframes()
+            .first()
+            .copied()
+            .unwrap_or(FrameIndex(0));
         let items = build_context_menu_items(
             target,
             &snap,
             frame_count,
+            first_keyframe,
             self.preview_mode == Some(PreviewMode::ExportAll),
             can_snapshot,
             can_align_exact,
@@ -9313,16 +9343,49 @@ impl ShearApp {
             return;
         };
 
+        let (min_start, max_end) = self
+            .undo_stack
+            .as_ref()
+            .and_then(|stack| segment_neighbor_bounds(stack.current(), trim.idx, frame_count))
+            .map(|(min, max)| (min.0, max.0))
+            .unwrap_or((0, frame_count));
+
+        let (edge_min, edge_max) = if trim.is_start {
+            let max_s = trim.cur_end.0.saturating_sub(1);
+            (min_start.min(max_s), max_s)
+        } else {
+            let min_e = (trim.cur_start.0 + 1).min(frame_count);
+            (min_e, max_end.max(min_e).min(frame_count))
+        };
+
         let cur_edge_sec = media.index.boundary_timeline_sec(if trim.is_start {
             trim.cur_start
         } else {
             trim.cur_end
         });
         let raw_sec = self.resolve_drag_seconds(mouse_x, prev_mx, shift_held, cur_edge_sec);
-        let resolved_sec = if !bypass_snap && self.duration_sec > 0.0 {
+        let target = if !bypass_snap && self.duration_sec > 0.0 {
             let w = f64::from(self.current_timeline_width_px().max(1.0));
             let sec_per_px = (self.viewport.visible_span() * self.duration_sec) / w;
             let pins_sec = self.pins_sec();
+            let kf_targets: Vec<(FrameIndex, f64)> = if self.snap_to_keyframes
+                && self.export_mode.is_keyframe_constrained()
+                && media.has_video()
+                && media.index.keyframes().len() > 1
+            {
+                let edge = if trim.is_start {
+                    CutEdge::Start
+                } else {
+                    CutEdge::End
+                };
+                lossless_edge_snap_frames(&media.index, edge)
+                    .into_iter()
+                    .filter(|kf| kf.0 >= edge_min && kf.0 <= edge_max)
+                    .map(|kf| (kf, media.index.boundary_timeline_sec(kf)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let chapters_sec: Vec<f64> = media
                 .index
                 .chapters
@@ -9332,51 +9395,26 @@ impl ShearApp {
             let snap_res = resolve_pixel_snap(
                 raw_sec,
                 sec_per_px,
-                &pins_sec,
-                &chapters_sec,
-                Some(origin.playhead_sec),
+                SnapTargets {
+                    pins_sec: &pins_sec,
+                    keyframes: &kf_targets,
+                    chapters_sec: &chapters_sec,
+                    playhead_sec: Some(origin.playhead_sec),
+                },
                 self.active_snap,
                 PinSnapConfig::default(),
             );
             self.active_snap = snap_res.kind.map(|k| (snap_res.sec, k));
-            snap_res.sec
+            snap_res
+                .keyframe
+                .unwrap_or_else(|| self.seconds_to_boundary_frame(snap_res.sec))
         } else {
             self.active_snap = None;
-            raw_sec
+            self.seconds_to_boundary_frame(raw_sec)
         };
 
-        let target = self.seconds_to_boundary_frame(resolved_sec);
-
-        // Prevent post-Split adjacent clips from crossing through each other during trim drags.
-        let (min_start, max_end) = self
-            .undo_stack
-            .as_ref()
-            .map(|stack| {
-                let segs = &stack.current().segments;
-                if segs.len() <= 1 {
-                    return (0usize, frame_count);
-                }
-                let prev_end = segs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, s)| j != trim.idx && s.end.0 <= trim.orig_start.0)
-                    .map(|(_, s)| s.end.0)
-                    .max()
-                    .unwrap_or(0);
-                let next_start = segs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(j, s)| j != trim.idx && s.start.0 >= trim.orig_end.0)
-                    .map(|(_, s)| s.start.0)
-                    .min()
-                    .unwrap_or(frame_count);
-                (prev_end, next_start)
-            })
-            .unwrap_or((0, frame_count));
-
         if trim.is_start {
-            let max_s = trim.cur_end.0.saturating_sub(1);
-            let clamped = FrameIndex(target.0.clamp(min_start.min(max_s), max_s));
+            let clamped = FrameIndex(target.0.clamp(edge_min, edge_max));
             if clamped != target {
                 self.active_snap = None;
             }
@@ -9384,8 +9422,7 @@ impl ShearApp {
             self.live_trim = Some(trim);
             self.preview_frame_scrub(clamped);
         } else {
-            let min_e = (trim.cur_start.0 + 1).min(frame_count);
-            let clamped = FrameIndex(target.0.clamp(min_e, max_end.max(min_e).min(frame_count)));
+            let clamped = FrameIndex(target.0.clamp(edge_min, edge_max));
             if clamped != target {
                 self.active_snap = None;
             }
@@ -12632,20 +12669,31 @@ impl ShearApp {
                     }
                 })
                 .collect();
-            Some((prev_kf, next_kf, playhead_val, spacing_val, rows))
+            let show_snap_toggle = keyframe_constrained && keyframes.len() > 1;
+            Some((
+                prev_kf,
+                next_kf,
+                playhead_val,
+                spacing_val,
+                show_snap_toggle,
+                rows,
+            ))
         });
 
+        let compact = viewport_h < 700.0;
+        let section_gap = if compact { 4.0 } else { 8.0 };
         let mut trim_scroll_body = div()
             .id("seg-list-scroll")
+            .debug_selector(|| "seg-list-scroll".into())
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.trim_scroll)
             .when(active_drag.is_some(), |el| el.cursor_grabbing())
             .px(px(TRIM_SCROLL_PX))
-            .py(px(12.0))
+            .py(px(if compact { 8.0 } else { 12.0 }))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(section_gap))
             .child(
                 div()
                     .debug_selector(|| "trim-selection-header".into())
@@ -12806,7 +12854,7 @@ impl ShearApp {
                 div()
                     .flex_none()
                     .w_full()
-                    .pt(px(8.0))
+                    .pt(px(section_gap))
                     .border_t_1()
                     .border_color(theme.border_faint)
                     .flex()
@@ -13213,7 +13261,7 @@ impl ShearApp {
                 col.child(
                     div()
                         .flex_none()
-                        .pt(px(8.0))
+                        .pt(px(section_gap))
                         .border_t_1()
                         .border_color(theme.border_faint)
                         .flex()
@@ -13359,7 +13407,7 @@ impl ShearApp {
             }))
             .when_some(
                 keyframe_panel,
-                |col, (prev_kf, next_kf, playhead_val, spacing_val, kf_rows)| {
+                |col, (prev_kf, next_kf, playhead_val, spacing_val, show_snap_toggle, kf_rows)| {
                     let kf_hover = theme.element_hover;
                     let kf_press = theme.element_active;
                     let kf_border_hover = theme.border_strong;
@@ -13369,7 +13417,7 @@ impl ShearApp {
                     let has_next = next_kf.is_some();
                     let nav_label = |label: &'static str, target: Option<FrameIndex>| {
                         if multi_clip
-                            && viewport_h < 700.0
+                            && compact
                             && let Some(frame) = target
                             && let Some(index) = self
                                 .media
@@ -13384,7 +13432,7 @@ impl ShearApp {
                     col.child(
                         div()
                             .flex_none()
-                            .pt(px(8.0))
+                            .pt(px(section_gap))
                             .border_t_1()
                             .border_color(theme.border_faint)
                             .flex()
@@ -13547,6 +13595,71 @@ impl ShearApp {
                                             ),
                                     ),
                             )
+                            .when(show_snap_toggle, |c| {
+                                let snap_kf = self.snap_to_keyframes;
+                                let snap_focus = focus_ring.clone();
+                                let snap_hover = theme.element_hover;
+                                let snap_press = theme.element_active;
+                                c.child(
+                                    div()
+                                        .id("sw-snap-keyframes-row")
+                                        .debug_selector(|| "sw-snap-keyframes-row".into())
+                                        .flex_none()
+                                        .mx(px(-4.0))
+                                        .h(px(24.0))
+                                        .px(px(4.0))
+                                        .rounded(px(Theme::control_radius()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .cursor_pointer()
+                                        .tab_index(0)
+                                        .hover(move |s| s.bg(snap_hover))
+                                        .active(move |s| s.bg(snap_press))
+                                        .focus_visible(move |s| s.shadow(snap_focus.clone()))
+                                        .tooltip(inspector_tooltip(
+                                            "Snap trim handles to lossless keyframes while dragging (hold Alt to bypass)",
+                                            None,
+                                        ))
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &KeyDownEvent, _, cx| {
+                                                if !ev.keystroke.modifiers.control
+                                                    && !ev.keystroke.modifiers.alt
+                                                    && matches!(
+                                                        ev.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    )
+                                                {
+                                                    this.snap_to_keyframes =
+                                                        !this.snap_to_keyframes;
+                                                    this.persist_prefs();
+                                                    cx.stop_propagation();
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.snap_to_keyframes = !this.snap_to_keyframes;
+                                            this.persist_prefs();
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(Theme::TEXT_SM))
+                                                .text_color(if snap_kf {
+                                                    theme.text
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child("Snap to keyframes"),
+                                        )
+                                        .child(
+                                            toggle("sw-snap-keyframes", theme, snap_kf, false)
+                                                .tab_stop(false),
+                                        ),
+                                )
+                            })
                             .when(!kf_rows.is_empty(), |c| {
                                 let row_hover = theme.element_hover;
                                 let row_press = theme.element_active;
@@ -13578,6 +13691,7 @@ impl ShearApp {
                                             let row_focus = focus_ring.clone();
                                             div()
                                                 .id(("kf-row", kf_idx))
+                                                .debug_selector(move || format!("kf-row-{kf_idx}"))
                                                 .mx(px(-4.0))
                                                 .h(px(26.0))
                                                 .px(px(4.0))
@@ -20999,6 +21113,7 @@ mod tests {
             },
             &full,
             300,
+            FrameIndex(0),
             false,
             true,
             false,
@@ -21034,6 +21149,7 @@ mod tests {
             },
             &full,
             300,
+            FrameIndex(0),
             false,
             true,
             true,
@@ -21056,6 +21172,7 @@ mod tests {
             },
             &full,
             300,
+            FrameIndex(0),
             false,
             false,
             false,
@@ -21069,7 +21186,6 @@ mod tests {
             }
         )));
 
-        // Boundary click disables Split clip here.
         let edge_items = build_context_menu_items(
             ContextMenuTarget::Clip {
                 idx: 0,
@@ -21077,6 +21193,7 @@ mod tests {
             },
             &full,
             300,
+            FrameIndex(0),
             false,
             true,
             false,
@@ -21089,6 +21206,36 @@ mod tests {
                 ..
             }
         )));
+
+        for (split_frame, expected_enabled) in [
+            (FrameIndex(4), false),
+            (FrameIndex(10), false),
+            (FrameIndex(11), true),
+        ] {
+            let leading_kf_items = build_context_menu_items(
+                ContextMenuTarget::Clip {
+                    idx: 0,
+                    frame: split_frame,
+                },
+                &full,
+                300,
+                FrameIndex(10),
+                false,
+                true,
+                false,
+            );
+            assert!(
+                leading_kf_items.iter().any(|i| matches!(
+                    i,
+                    ContextMenuItem::Command {
+                        id: MENU_SPLIT_HERE,
+                        enabled,
+                        ..
+                    } if *enabled == expected_enabled
+                )),
+                "split at {split_frame:?} with first_keyframe=10 expected enabled={expected_enabled}"
+            );
+        }
 
         // Multi-clip pin target respects neighbor bounds: active clip is [100, 200), left clip is [0, 80).
         let multi = EditSnapshot {
@@ -21111,6 +21258,7 @@ mod tests {
             },
             &multi,
             300,
+            FrameIndex(0),
             false,
             true,
             false,
@@ -21140,6 +21288,7 @@ mod tests {
             },
             &multi,
             300,
+            FrameIndex(0),
             false,
             true,
             false,
@@ -21168,6 +21317,7 @@ mod tests {
             },
             &multi,
             300,
+            FrameIndex(0),
             true,
             true,
             false,
@@ -23177,6 +23327,121 @@ mod tests {
         let exact = resolve_one(60, 120);
         assert!(segment_is_exact_lossless(&idx, &exact[0]));
         assert!(!any_segment_has_boundary_shift(&idx, &exact));
+
+        let leading_raw: Vec<shear_domain::RawFrameInput> = (0..120)
+            .map(|i| shear_domain::RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: i == 5 || i == 60,
+                gop_kind: if i == 5 || i == 60 {
+                    shear_domain::GopKind::ClosedRandomAccess
+                } else {
+                    shear_domain::GopKind::Unknown
+                },
+            })
+            .collect();
+        let leading_idx = MediaIndex::from_raw(
+            StreamIndex(0),
+            tb,
+            shear_domain::Pts::new(0, tb),
+            shear_domain::Pts::new(120, tb),
+            vec![StreamInfo {
+                index: StreamIndex(0),
+                kind: StreamKind::Video,
+                codec_name: "h264".to_owned(),
+                timebase: tb,
+                sample_rate: None,
+                channels: None,
+                bits_per_sample: None,
+                sample_format: None,
+                picture: None,
+                language: None,
+                title: None,
+                default_enabled: true,
+                is_telemetry: false,
+            }],
+            leading_raw,
+        )
+        .unwrap();
+        let snapped_later = EditSnapshot {
+            segments: vec![SegmentSpec::new(FrameIndex(0), FrameIndex(60))],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        }
+        .resolve_kept(&leading_idx);
+        let (start_shifted, end_shifted, pre_roll_sec, tail_sec) =
+            segment_boundary_shifts(&leading_idx, &snapped_later[0]);
+        assert!(start_shifted);
+        assert!(!end_shifted);
+        assert_eq!(pre_roll_sec, 0.0);
+        assert_eq!(tail_sec, 0.0);
+        assert!(!segment_is_exact_lossless(&leading_idx, &snapped_later[0]));
+        assert!(any_segment_has_cut_shift(&leading_idx, &snapped_later));
+        assert!(any_segment_has_boundary_shift(&leading_idx, &snapped_later));
+
+        let zero_ms_leading_raw: Vec<shear_domain::RawFrameInput> = (0..120)
+            .map(|i| shear_domain::RawFrameInput {
+                pts_ticks: if i == 0 { 0 } else { i - 1 },
+                duration_ticks: if i == 0 { 0 } else { 1 },
+                is_keyframe: i == 1 || i == 60,
+                gop_kind: if i == 1 || i == 60 {
+                    shear_domain::GopKind::ClosedRandomAccess
+                } else {
+                    shear_domain::GopKind::Unknown
+                },
+            })
+            .collect();
+        let zero_ms_leading_idx = MediaIndex::from_raw(
+            StreamIndex(0),
+            tb,
+            shear_domain::Pts::new(0, tb),
+            shear_domain::Pts::new(119, tb),
+            vec![StreamInfo {
+                index: StreamIndex(0),
+                kind: StreamKind::Video,
+                codec_name: "h264".to_owned(),
+                timebase: tb,
+                sample_rate: None,
+                channels: None,
+                bits_per_sample: None,
+                sample_format: None,
+                picture: None,
+                language: None,
+                title: None,
+                default_enabled: true,
+                is_telemetry: false,
+            }],
+            zero_ms_leading_raw,
+        )
+        .unwrap();
+        let zero_ms_snapped_later = EditSnapshot {
+            segments: vec![SegmentSpec::new(FrameIndex(0), FrameIndex(60))],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        }
+        .resolve_kept(&zero_ms_leading_idx);
+        let (zero_start_shifted, zero_end_shifted, zero_pre_roll, zero_tail) =
+            segment_boundary_shifts(&zero_ms_leading_idx, &zero_ms_snapped_later[0]);
+        assert!(zero_start_shifted);
+        assert!(!zero_end_shifted);
+        assert_eq!(zero_pre_roll, 0.0);
+        assert_eq!(zero_tail, 0.0);
+        assert!(!segment_is_exact_lossless(
+            &zero_ms_leading_idx,
+            &zero_ms_snapped_later[0]
+        ));
+        assert!(any_segment_has_cut_shift(
+            &zero_ms_leading_idx,
+            &zero_ms_snapped_later
+        ));
+        assert!(any_segment_has_boundary_shift(
+            &zero_ms_leading_idx,
+            &zero_ms_snapped_later
+        ));
     }
 
     #[test]
@@ -23419,7 +23684,7 @@ mod tests {
         assert_eq!(aligned.start(), FrameIndex(30));
         assert_eq!(aligned.end(), FrameIndex(120));
 
-        let neighbor_clamped = EditSnapshot {
+        let neighbor_blocked = EditSnapshot {
             segments: vec![
                 SegmentSpec::new(FrameIndex(0), FrameIndex(35)),
                 SegmentSpec::new(FrameIndex(40), FrameIndex(100)),
@@ -23429,10 +23694,10 @@ mod tests {
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
         };
-        let clamped =
-            compute_aligned_segment_range(&idx, &neighbor_clamped, 1).expect("should align");
-        assert_eq!(clamped.start(), FrameIndex(35));
-        assert_eq!(clamped.end(), FrameIndex(120));
+        let aligned_partial =
+            compute_aligned_segment_range(&idx, &neighbor_blocked, 1).expect("end should align");
+        assert_eq!(aligned_partial.start(), FrameIndex(40));
+        assert_eq!(aligned_partial.end(), FrameIndex(120));
     }
 
     #[test]
@@ -24754,6 +25019,78 @@ mod tests {
         assert_eq!(updates[1].1.start(), FrameIndex(90));
         assert_eq!(updates[1].1.end(), FrameIndex(150));
         assert!(updates[0].1.end().0 <= updates[1].1.start().0);
+
+        let sub_gop_ab = EditSnapshot {
+            segments: vec![
+                SegmentSpec::new(FrameIndex(0), FrameIndex(40)),
+                SegmentSpec::new(FrameIndex(50), FrameIndex(90)),
+            ],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+        let sub_gop_ba = EditSnapshot {
+            segments: vec![
+                SegmentSpec::new(FrameIndex(50), FrameIndex(90)),
+                SegmentSpec::new(FrameIndex(0), FrameIndex(40)),
+            ],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+        assert_eq!(compute_all_aligned_segments(&idx, &sub_gop_ab), None);
+        assert_eq!(compute_all_aligned_segments(&idx, &sub_gop_ba), None);
+
+        let partial_ab = EditSnapshot {
+            segments: vec![
+                SegmentSpec::new(FrameIndex(10), FrameIndex(40)),
+                SegmentSpec::new(FrameIndex(50), FrameIndex(105)),
+            ],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+        let partial_ba = EditSnapshot {
+            segments: vec![
+                SegmentSpec::new(FrameIndex(50), FrameIndex(105)),
+                SegmentSpec::new(FrameIndex(10), FrameIndex(40)),
+            ],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+        let res_ab = compute_all_aligned_segments(&idx, &partial_ab).expect("outer edges align");
+        let res_ba = compute_all_aligned_segments(&idx, &partial_ba).expect("outer edges align");
+        assert_eq!(
+            res_ab,
+            vec![
+                (
+                    0,
+                    RequestedRange::new(FrameIndex(0), FrameIndex(40)).unwrap()
+                ),
+                (
+                    1,
+                    RequestedRange::new(FrameIndex(50), FrameIndex(120)).unwrap()
+                ),
+            ]
+        );
+        assert_eq!(
+            res_ba,
+            vec![
+                (
+                    0,
+                    RequestedRange::new(FrameIndex(50), FrameIndex(120)).unwrap()
+                ),
+                (
+                    1,
+                    RequestedRange::new(FrameIndex(0), FrameIndex(40)).unwrap()
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -24873,7 +25210,7 @@ mod tests {
         });
         for frame in [FrameIndex(198), FrameIndex(60)] {
             assert!(!push_snapshot_edit(&mut history, live.is_some(), |snap| {
-                split_at_frame(snap, frame)
+                split_at_frame(snap, frame, FrameIndex(0))
             }));
         }
         assert!(!push_snapshot_edit(&mut history, live.is_some(), |snap| {
@@ -24905,7 +25242,7 @@ mod tests {
     fn released_pointer_allows_split_and_reorder_to_commit_again() {
         let mut history = UndoStack::new(split_fixture(), 64);
         assert!(push_snapshot_edit(&mut history, false, |snap| {
-            split_at_frame(snap, FrameIndex(198))
+            split_at_frame(snap, FrameIndex(198), FrameIndex(0))
         }));
         assert_eq!(history.current().segments.len(), 3);
         assert_eq!(history.current().segments[1].end, FrameIndex(198));
@@ -34100,5 +34437,616 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    fn align_refuses_transcode_and_split_refuses_frames_at_or_before_first_keyframe(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        let tb = shear_domain::Timebase::new(1, 10).unwrap();
+        let raw: Vec<shear_domain::RawFrameInput> = (0..100_i64)
+            .map(|i| shear_domain::RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: matches!(i, 10 | 40 | 70),
+                gop_kind: if matches!(i, 10 | 40 | 70) {
+                    shear_domain::GopKind::ClosedRandomAccess
+                } else {
+                    shear_domain::GopKind::Unknown
+                },
+            })
+            .collect();
+        let media = IndexedMedia {
+            path: PathBuf::from("leading.mp4"),
+            index: MediaIndex::from_raw(
+                StreamIndex(0),
+                tb,
+                shear_domain::Pts::new(0, tb),
+                shear_domain::Pts::new(100, tb),
+                vec![StreamInfo {
+                    index: StreamIndex(0),
+                    kind: StreamKind::Video,
+                    codec_name: "h264".to_owned(),
+                    timebase: tb,
+                    sample_rate: None,
+                    channels: None,
+                    bits_per_sample: None,
+                    sample_format: None,
+                    picture: None,
+                    language: None,
+                    title: None,
+                    default_enabled: true,
+                    is_telemetry: false,
+                }],
+                raw,
+            )
+            .unwrap(),
+            video_width: 1280,
+            video_height: 720,
+            rotation_deg: 0,
+            is_hdr: false,
+            is_full_scan: true,
+            cover_art: None,
+        };
+        let unaligned_snap = EditSnapshot {
+            segments: vec![SegmentSpec::new(FrameIndex(20), FrameIndex(85))],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+
+        app.update(cx, |a, cx| {
+            a.current_path = Some(media.path.clone());
+            a.media = Some(Arc::new(media));
+            a.duration_sec = 10.0;
+            a.undo_stack = Some(UndoStack::new(unaligned_snap.clone(), 64));
+            a.export_mode = ExportMode::Transcode;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        app.update(cx, |a, _| {
+            assert!(!a.can_align_any_segment_to_keyframes());
+            assert!(!a.align_segment_to_exact_lossless(0));
+            assert!(!a.align_active_or_all_to_keyframes());
+            assert_eq!(a.effective_snapshot().as_ref(), Some(&unaligned_snap));
+
+            a.export_mode = ExportMode::Lossless;
+            assert!(a.can_align_any_segment_to_keyframes());
+            assert!(a.align_active_or_all_to_keyframes());
+            let aligned = a.effective_snapshot().unwrap();
+            assert_eq!(aligned.segments[0].start, FrameIndex(10));
+            assert_eq!(aligned.segments[0].end, FrameIndex(100));
+        });
+
+        let full_snap = EditSnapshot {
+            segments: vec![SegmentSpec::new(FrameIndex(0), FrameIndex(100))],
+            active_segment: 0,
+            pins: Vec::new(),
+            enabled_streams: vec![StreamIndex(0)],
+            merge_segments: true,
+        };
+        app.update(cx, |a, cx| {
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            cx.notify();
+        });
+
+        for blocked in [FrameIndex(4), FrameIndex(10)] {
+            app.update(cx, |a, _| {
+                a.seek_to_frame(blocked);
+                a.split_at_playhead();
+                assert_eq!(a.effective_snapshot().as_ref(), Some(&full_snap));
+                a.split_segment_at_frame(0, blocked);
+                assert_eq!(a.effective_snapshot().as_ref(), Some(&full_snap));
+            });
+        }
+
+        app.update(cx, |a, _| {
+            a.split_segment_at_frame(0, FrameIndex(11));
+            let after = a.effective_snapshot().unwrap();
+            assert_eq!(after.segments.len(), 2);
+            assert_eq!(after.segments[0].start, FrameIndex(0));
+            assert_eq!(after.segments[0].end, FrameIndex(11));
+            assert_eq!(after.segments[1].start, FrameIndex(11));
+            assert_eq!(after.segments[1].end, FrameIndex(100));
+        });
+    }
+
+    #[gpui::test]
+    fn snap_to_keyframes_toggle_visibility_keyboard_prefs_and_magnetic_drag(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        let font_sans = cx.read_global::<Theme, _>(|t, _| t.font_sans.clone());
+
+        let tb = shear_domain::Timebase::new(1, 10).unwrap();
+        let make_video = |kfs: &[(i64, shear_domain::GopKind)]| -> IndexedMedia {
+            let raw: Vec<shear_domain::RawFrameInput> = (0..300_i64)
+                .map(|i| {
+                    let gop = kfs.iter().find(|&&(f, _)| f == i).map(|&(_, g)| g);
+                    shear_domain::RawFrameInput {
+                        pts_ticks: i,
+                        duration_ticks: 1,
+                        is_keyframe: gop.is_some(),
+                        gop_kind: gop.unwrap_or(shear_domain::GopKind::Unknown),
+                    }
+                })
+                .collect();
+            IndexedMedia {
+                path: PathBuf::from("open_gop.mp4"),
+                index: MediaIndex::from_raw(
+                    StreamIndex(0),
+                    tb,
+                    shear_domain::Pts::new(0, tb),
+                    shear_domain::Pts::new(300, tb),
+                    vec![StreamInfo {
+                        index: StreamIndex(0),
+                        kind: StreamKind::Video,
+                        codec_name: "hevc".to_owned(),
+                        timebase: tb,
+                        sample_rate: None,
+                        channels: None,
+                        bits_per_sample: None,
+                        sample_format: None,
+                        picture: None,
+                        language: None,
+                        title: None,
+                        default_enabled: true,
+                        is_telemetry: false,
+                    }],
+                    raw,
+                )
+                .unwrap(),
+                video_width: 1280,
+                video_height: 720,
+                rotation_deg: 0,
+                is_hdr: false,
+                is_full_scan: true,
+                cover_art: None,
+            }
+        };
+
+        let multi_kf_media = Arc::new(make_video(&[
+            (0, shear_domain::GopKind::ClosedRandomAccess),
+            (60, shear_domain::GopKind::OpenGopWithLeadingFrames),
+            (120, shear_domain::GopKind::ClosedRandomAccess),
+            (180, shear_domain::GopKind::ClosedRandomAccess),
+            (240, shear_domain::GopKind::ClosedRandomAccess),
+        ]));
+        let single_kf_media = Arc::new(make_video(&[(
+            0,
+            shear_domain::GopKind::ClosedRandomAccess,
+        )]));
+
+        let audio_raw: Vec<shear_domain::RawFrameInput> = (0..100_i64)
+            .map(|i| shear_domain::RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: true,
+                gop_kind: shear_domain::GopKind::ClosedRandomAccess,
+            })
+            .collect();
+        let audio_media = Arc::new(IndexedMedia {
+            path: PathBuf::from("audio.flac"),
+            index: MediaIndex::from_raw(
+                StreamIndex(0),
+                tb,
+                shear_domain::Pts::new(0, tb),
+                shear_domain::Pts::new(100, tb),
+                vec![StreamInfo {
+                    index: StreamIndex(0),
+                    kind: StreamKind::Audio,
+                    codec_name: "flac".to_owned(),
+                    timebase: tb,
+                    sample_rate: Some(48_000),
+                    channels: Some(2),
+                    bits_per_sample: Some(16),
+                    sample_format: None,
+                    picture: None,
+                    language: None,
+                    title: None,
+                    default_enabled: true,
+                    is_telemetry: false,
+                }],
+                audio_raw,
+            )
+            .unwrap(),
+            video_width: 0,
+            video_height: 0,
+            rotation_deg: 0,
+            is_hdr: false,
+            is_full_scan: true,
+            cover_art: None,
+        });
+
+        let full_snap = EditSnapshot::initial_for_media(&multi_kf_media.index);
+        let prefs_dir =
+            std::env::temp_dir().join(format!("shear_snap_kf_gpui_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prefs_dir);
+        let prefs_file = prefs_dir.join("prefs.json");
+
+        app.update(cx, |a, cx| {
+            a.current_path = Some(multi_kf_media.path.clone());
+            a.media = Some(multi_kf_media.clone());
+            a.duration_sec = 30.0;
+            a.playhead_sec = 0.0;
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            a.set_inspector_open(true);
+            a.inspector.select_tab(InspectorTab::Segments);
+            a.export_mode = ExportMode::Lossless;
+            a.status.finish_index(&multi_kf_media);
+            a.prefs_path = prefs_file.clone();
+            cx.notify();
+        });
+
+        for sz in [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))] {
+            cx.simulate_resize(sz);
+            cx.run_until_parked();
+            let row = cx
+                .debug_bounds("sw-snap-keyframes-row")
+                .expect("snap toggle must render in Trim Lossless multi-keyframe video");
+            let inspector = cx.debug_bounds("inspector-panel").unwrap();
+            let sb_hit = cx.debug_bounds("insp-sb-hit-0").unwrap();
+            assert_contained_in(row, inspector, "sw-snap-keyframes-row", sz);
+            assert!(
+                row.right() <= sb_hit.left() && !row.intersects(&sb_hit),
+                "{sz:?}: sw-snap-keyframes-row {row:?} overlaps scrollbar strip {sb_hit:?}"
+            );
+            let label_w = shape_text_width(
+                cx,
+                "Snap to keyframes",
+                &font_sans,
+                px(Theme::TEXT_SM),
+                FontWeight::NORMAL,
+            );
+            assert!(
+                label_w + px(8.0 + 36.0 + 8.0) <= row.size.width + px(0.5),
+                "{sz:?}: sw-snap-keyframes-row label+toggle clipped in {:?}",
+                row.size.width
+            );
+            if sz == size(px(960.0), px(640.0)) {
+                let scroll = cx
+                    .debug_bounds("seg-list-scroll")
+                    .expect("seg-list-scroll must render");
+                let max_scroll_y = app.read_with(cx, |a, _| a.trim_scroll.max_offset().y);
+                assert!(
+                    max_scroll_y <= px(0.5),
+                    "{sz:?}: seg-list-scroll overflows vertically by {max_scroll_y:?}"
+                );
+                for kf_sel in ["kf-row-0", "kf-row-1"] {
+                    let kf_row = cx
+                        .debug_bounds(kf_sel)
+                        .unwrap_or_else(|| panic!("{kf_sel} must render at {sz:?}"));
+                    assert!(
+                        kf_row.size.width > px(0.0)
+                            && kf_row.size.height > px(0.0)
+                            && scroll.left() <= kf_row.left() + px(0.5)
+                            && kf_row.right() <= scroll.right() + px(0.5)
+                            && scroll.top() <= kf_row.top() + px(0.5)
+                            && kf_row.bottom() <= scroll.bottom() + px(0.5),
+                        "{sz:?}: {kf_sel} {kf_row:?} clipped outside seg-list-scroll {scroll:?}"
+                    );
+                }
+            }
+        }
+
+        assert!(!app.read_with(cx, |a, _| a.snap_to_keyframes));
+        app.update(cx, |a, _| a.is_automated_run = false);
+        let row_center = cx.debug_bounds("sw-snap-keyframes-row").unwrap().center();
+        cx.simulate_click(row_center, Default::default());
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.snap_to_keyframes));
+        assert!(UserPrefs::load_from_path(&prefs_file).snap_to_keyframes);
+
+        cx.simulate_click(row_center, Default::default());
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |a, _| a.snap_to_keyframes));
+        assert!(!UserPrefs::load_from_path(&prefs_file).snap_to_keyframes);
+        app.update(cx, |a, _| a.is_automated_run = true);
+        let _ = std::fs::remove_dir_all(&prefs_dir);
+
+        app.update(cx, |a, cx| {
+            a.is_paused = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let mut reached = false;
+        for _ in 0..48 {
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let before = app.read_with(cx, |a, _| a.snap_to_keyframes);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            if app.read_with(cx, |a, _| a.snap_to_keyframes) != before {
+                reached = true;
+                break;
+            }
+        }
+        assert!(
+            reached,
+            "Tab navigation must focus sw-snap-keyframes-row and Enter must toggle it"
+        );
+        assert!(app.read_with(cx, |a, _| a.snap_to_keyframes));
+        assert!(app.read_with(cx, |a, _| a.is_paused));
+
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        assert!(!app.read_with(cx, |a, _| a.snap_to_keyframes));
+        assert!(
+            app.read_with(cx, |a, _| a.is_paused),
+            "Space on focused sw-snap-keyframes-row must not toggle playback"
+        );
+
+        app.update(cx, |a, cx| {
+            a.export_mode = ExportMode::Transcode;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sw-snap-keyframes-row").is_none());
+
+        app.update(cx, |a, cx| {
+            a.export_mode = ExportMode::Lossless;
+            a.media = Some(audio_media.clone());
+            a.duration_sec = 10.0;
+            a.undo_stack = Some(UndoStack::new(
+                EditSnapshot::initial_for_media(&audio_media.index),
+                64,
+            ));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sw-snap-keyframes-row").is_none());
+
+        app.update(cx, |a, cx| {
+            a.media = Some(single_kf_media.clone());
+            a.duration_sec = 30.0;
+            a.undo_stack = Some(UndoStack::new(
+                EditSnapshot::initial_for_media(&single_kf_media.index),
+                64,
+            ));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sw-snap-keyframes-row").is_none());
+
+        app.update(cx, |a, cx| {
+            a.media = Some(multi_kf_media.clone());
+            a.duration_sec = 30.0;
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            let mut queue = MergeQueueState::new(JobGen(1));
+            queue.enqueue_placeholders(vec![PathBuf::from("a.mp4"), PathBuf::from("b.mp4")]);
+            a.merge_queue = Some(queue);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sw-snap-keyframes-row").is_none());
+
+        app.update(cx, |a, cx| {
+            a.merge_queue = None;
+            a.snap_to_keyframes = true;
+            a.playhead_sec = 0.0;
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sw-snap-keyframes-row").is_some());
+
+        let (tl_x0, tl_w, tl_y) = app.read_with(cx, |a, _| {
+            let b = a.timeline_bounds.get();
+            (f32::from(b.origin.x), f32::from(b.size.width), b.center().y)
+        });
+        let x_for_frame = |frame: usize| -> Pixels {
+            let sec = multi_kf_media
+                .index
+                .boundary_timeline_sec(FrameIndex(frame));
+            px(tl_x0 + ((sec / 30.0) as f32) * tl_w)
+        };
+
+        for (snap_on, mode, label) in [
+            (false, ExportMode::Lossless, "toggle OFF"),
+            (true, ExportMode::Transcode, "Transcode mode"),
+        ] {
+            app.update(cx, |a, cx| {
+                a.snap_to_keyframes = snap_on;
+                a.export_mode = mode;
+                a.playhead_sec = 0.0;
+                a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let start_handle_x = app.read_with(cx, |a, _| px(a.segments_viewport_px()[0].0));
+            cx.simulate_mouse_down(
+                point(start_handle_x, tl_y),
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.simulate_mouse_move(
+                point(x_for_frame(120) + px(4.0), tl_y),
+                MouseButton::Left,
+                Default::default(),
+            );
+            app.read_with(cx, |a, _| {
+                let trim = a.live_trim.expect(label);
+                assert_ne!(
+                    trim.cur_start,
+                    FrameIndex(120),
+                    "{label} must not snap to kf"
+                );
+                assert_ne!(
+                    a.active_snap.map(|(_, k)| k),
+                    Some(PinSnapKind::Keyframe),
+                    "{label} must not lock PinSnapKind::Keyframe"
+                );
+            });
+            cx.simulate_mouse_up(
+                point(x_for_frame(120) + px(4.0), tl_y),
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.run_until_parked();
+        }
+
+        app.update(cx, |a, cx| {
+            a.snap_to_keyframes = true;
+            a.export_mode = ExportMode::Lossless;
+            a.playhead_sec = 0.0;
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let start_handle_x = app.read_with(cx, |a, _| px(a.segments_viewport_px()[0].0));
+        cx.simulate_mouse_down(
+            point(start_handle_x, tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(x_for_frame(120) + px(4.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging start handle");
+            assert_eq!(trim.cur_start, FrameIndex(120));
+            assert_eq!(a.active_snap.map(|(_, k)| k), Some(PinSnapKind::Keyframe));
+        });
+
+        cx.simulate_mouse_move(
+            point(x_for_frame(60) + px(3.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging start handle");
+            assert_ne!(trim.cur_start, FrameIndex(60));
+            assert_ne!(a.active_snap.map(|(_, k)| k), Some(PinSnapKind::Keyframe));
+        });
+
+        let alt_mods = gpui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        cx.simulate_mouse_move(
+            point(x_for_frame(120) + px(3.0), tl_y),
+            MouseButton::Left,
+            alt_mods,
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging start handle with Alt");
+            assert_ne!(trim.cur_start, FrameIndex(120));
+            assert!(a.active_snap.is_none());
+        });
+
+        cx.simulate_mouse_move(
+            point(x_for_frame(120) - px(4.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_up(
+            point(x_for_frame(120) - px(4.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |a, _| a.effective_snapshot().unwrap().segments[0].start),
+            FrameIndex(120)
+        );
+
+        app.update(cx, |a, cx| {
+            a.playhead_sec = 0.0;
+            a.undo_stack = Some(UndoStack::new(
+                EditSnapshot {
+                    segments: vec![SegmentSpec::new(FrameIndex(0), FrameIndex(300))],
+                    active_segment: 0,
+                    pins: vec![FrameIndex(178)],
+                    enabled_streams: vec![StreamIndex(0)],
+                    merge_segments: true,
+                },
+                64,
+            ));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let start_x = app.read_with(cx, |a, _| px(a.segments_viewport_px()[0].0));
+        cx.simulate_mouse_down(point(start_x, tl_y), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            point(x_for_frame(180) + px(1.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging with pin near keyframe");
+            assert_eq!(trim.cur_start, FrameIndex(178));
+            assert_eq!(a.active_snap.map(|(_, k)| k), Some(PinSnapKind::Pin));
+        });
+        cx.simulate_mouse_up(
+            point(x_for_frame(180) + px(1.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.run_until_parked();
+
+        app.update(cx, |a, cx| {
+            a.playhead_sec = 0.0;
+            a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let end_x = app.read_with(cx, |a, _| px(a.segments_viewport_px()[0].1) - px(4.0));
+        cx.simulate_mouse_down(point(end_x, tl_y), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            point(x_for_frame(60) + px(3.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging end handle to CRA 60");
+            assert_eq!(trim.cur_end, FrameIndex(60));
+            assert_eq!(a.active_snap.map(|(_, k)| k), Some(PinSnapKind::Keyframe));
+        });
+        cx.simulate_mouse_move(
+            point(x_for_frame(300) - px(4.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        app.read_with(cx, |a, _| {
+            let trim = a.live_trim.expect("dragging end handle to EOF");
+            assert_eq!(trim.cur_end, FrameIndex(300));
+            assert_eq!(a.active_snap.map(|(_, k)| k), Some(PinSnapKind::Keyframe));
+        });
+        cx.simulate_mouse_up(
+            point(x_for_frame(300) - px(4.0), tl_y),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            app.read_with(cx, |a, _| a.effective_snapshot().unwrap().segments[0].end),
+            FrameIndex(300)
+        );
+
+        let start_x = app.read_with(cx, |a, _| px(a.segments_viewport_px()[0].0));
+        cx.simulate_mouse_down(point(start_x, tl_y), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(x_for_frame(145), tl_y), MouseButton::Left, alt_mods);
+        cx.simulate_mouse_up(point(x_for_frame(145), tl_y), MouseButton::Left, alt_mods);
+        cx.run_until_parked();
+        let unaligned_start =
+            app.read_with(cx, |a, _| a.effective_snapshot().unwrap().segments[0].start);
+        assert!(unaligned_start > FrameIndex(120) && unaligned_start < FrameIndex(180));
+
+        let align_btn = cx
+            .debug_bounds("btn-deck-align")
+            .expect("one-shot Align button must appear for unaligned clip");
+        cx.simulate_click(align_btn.center(), Default::default());
+        cx.run_until_parked();
+        let repaired = app.read_with(cx, |a, _| {
+            a.effective_snapshot().unwrap().segments[0].clone()
+        });
+        assert_eq!(repaired.start, FrameIndex(120));
+        assert_eq!(repaired.end, FrameIndex(300));
     }
 }

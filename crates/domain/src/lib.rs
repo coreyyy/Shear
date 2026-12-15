@@ -29,15 +29,16 @@ pub use path_identity::{
     absolute_long_path, paths_collide, resolve_path_identity, same_physical_file,
 };
 pub use planner::{
-    AudioCutWindow, CutMode, CutWarning, ExportOutputJob, ExportPlan, OutputPolicy, RequestedRange,
-    SafeCutRange, align_range_to_lossless_boundaries, build_export_plan, export_output_paths,
-    plan_audio_drift, resolve_safe_cut, split_segment_output_path,
+    AudioCutWindow, CutEdge, CutMode, CutWarning, ExportOutputJob, ExportPlan, OutputPolicy,
+    RequestedRange, SafeCutRange, align_range_to_lossless_boundaries, build_export_plan,
+    export_output_paths, lossless_edge_snap_frames, plan_audio_drift, resolve_safe_cut,
+    split_segment_output_path,
 };
 pub use speed::{ExportSpeed, PlaybackSpeed, SpeedAudioPolicy, check_speed_export_compatibility};
 pub use time::{FrameIndex, JobGen, KeyframeIndex, Pts, StreamIndex, Timebase};
 pub use timeline_math::{
     FilmstripLayout, MAX_TIMELINE_ZOOM, MIN_TIMELINE_ZOOM, PinSnapConfig, PinSnapKind,
-    PinSnapResult, PreviewAction, RulerHit, RulerKeyframeTick, RulerTick, ThumbKey,
+    PinSnapResult, PreviewAction, RulerHit, RulerKeyframeTick, RulerTick, SnapTargets, ThumbKey,
     TimelineViewport, TrimmerHit, compute_edge_autoscroll_delta, compute_filmstrip_layout,
     compute_ruler_keyframe_ticks, compute_ruler_ticks, find_adjacent_nav_frame,
     format_adaptive_ruler_label, hit_test_ruler, hit_test_trimmer, plan_new_segment_at,

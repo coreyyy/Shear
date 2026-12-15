@@ -294,11 +294,55 @@ pub fn resolve_safe_cut(
     })
 }
 
-/// Snaps `req` to the exact lossless GOP cut boundaries resolved by `resolve_safe_cut`,
-/// clamped to `[min_start, max_end]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutEdge {
+    Start,
+    End,
+}
+
+/// Returns every exact lossless GOP boundary frame valid for `edge`, matching `resolve_safe_cut`.
+#[must_use]
+pub fn lossless_edge_snap_frames(index: &MediaIndex, edge: CutEdge) -> Vec<FrameIndex> {
+    let frame_count = index.frame_count();
+    let keyframes = index.keyframes();
+    if frame_count == 0 || keyframes.is_empty() {
+        return Vec::new();
+    }
+    match edge {
+        CutEdge::Start => keyframes
+            .iter()
+            .copied()
+            .filter(|&kf| {
+                index.frame(kf).is_some_and(|f| {
+                    index
+                        .keyframe_frame(f.safe_prev_kf)
+                        .is_some_and(|safe| safe.index == kf)
+                })
+            })
+            .collect(),
+        CutEdge::End => {
+            let first_keyframe = keyframes[0];
+            let eof = FrameIndex(frame_count);
+            let mut targets: Vec<FrameIndex> = keyframes
+                .iter()
+                .copied()
+                .filter(|&kf| kf > first_keyframe)
+                .collect();
+            if targets.last().copied() != Some(eof) {
+                targets.push(eof);
+            }
+            targets
+        }
+    }
+}
+
+/// Snaps `req` to the exact lossless GOP cut boundaries resolved by `resolve_safe_cut`
+/// without crossing `[min_start, max_end]` or clamping onto non-keyframe neighbor bounds.
 ///
-/// Returns `None` when `req` cannot be resolved, clamping would collapse the range,
-/// or `req` already matches the clamped lossless boundaries.
+/// Each edge moves to its lossless boundary only when that boundary stays within
+/// `[min_start, max_end]`; blocked edges remain unchanged. Returns `None` when
+/// `min_start >= max_end`, `req` cannot be resolved, the result would collapse, or
+/// neither edge can move.
 #[must_use]
 pub fn align_range_to_lossless_boundaries(
     index: &MediaIndex,
@@ -306,9 +350,20 @@ pub fn align_range_to_lossless_boundaries(
     min_start: FrameIndex,
     max_end: FrameIndex,
 ) -> Option<RequestedRange> {
+    if min_start >= max_end {
+        return None;
+    }
     let safe = resolve_safe_cut(index, req).ok()?;
-    let aligned_start = safe.effective_start.max(min_start);
-    let aligned_end = safe.effective_end.min(max_end);
+    let aligned_start = if safe.effective_start >= min_start {
+        safe.effective_start
+    } else {
+        req.start()
+    };
+    let aligned_end = if safe.effective_end <= max_end {
+        safe.effective_end
+    } else {
+        req.end()
+    };
     if aligned_start >= aligned_end {
         return None;
     }
@@ -1120,7 +1175,15 @@ mod tests {
 
         assert_eq!(
             align_range_to_lossless_boundaries(&idx, unaligned, FrameIndex(2), FrameIndex(18)),
-            Some(RequestedRange::new(FrameIndex(2), FrameIndex(18)).unwrap())
+            None
+        );
+        assert_eq!(
+            align_range_to_lossless_boundaries(&idx, unaligned, FrameIndex(2), FrameIndex(30)),
+            Some(RequestedRange::new(FrameIndex(3), FrameIndex(20)).unwrap())
+        );
+        assert_eq!(
+            align_range_to_lossless_boundaries(&idx, unaligned, FrameIndex(0), FrameIndex(18)),
+            Some(RequestedRange::new(FrameIndex(0), FrameIndex(14)).unwrap())
         );
         assert_eq!(
             align_range_to_lossless_boundaries(&idx, on_open_gop, FrameIndex(20), FrameIndex(30)),
@@ -1130,10 +1193,136 @@ mod tests {
             align_range_to_lossless_boundaries(&idx, unaligned, FrameIndex(25), FrameIndex(20)),
             None
         );
+        assert_eq!(
+            align_range_to_lossless_boundaries(&idx, unaligned, FrameIndex(10), FrameIndex(10)),
+            None
+        );
         let oob = RequestedRange::new(FrameIndex(30), FrameIndex(35)).unwrap();
         assert_eq!(
             align_range_to_lossless_boundaries(&idx, oob, FrameIndex(0), FrameIndex(35)),
             None
         );
+    }
+
+    #[test]
+    fn lossless_edge_snap_frames_matches_resolve_safe_cut_for_closed_open_gop_and_leading_frames() {
+        let tb = Timebase::new(1, 10).unwrap();
+
+        let closed_raw: Vec<RawFrameInput> = (0..30)
+            .map(|i| RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: i % 10 == 0,
+                gop_kind: if i % 10 == 0 {
+                    GopKind::ClosedRandomAccess
+                } else {
+                    GopKind::Unknown
+                },
+            })
+            .collect();
+        let closed = make_index(closed_raw, 0, tb);
+        let closed_starts = lossless_edge_snap_frames(&closed, CutEdge::Start);
+        let closed_ends = lossless_edge_snap_frames(&closed, CutEdge::End);
+        assert_eq!(
+            closed_starts,
+            vec![FrameIndex(0), FrameIndex(10), FrameIndex(20)]
+        );
+        assert_eq!(
+            closed_ends,
+            vec![FrameIndex(10), FrameIndex(20), FrameIndex(30)]
+        );
+        for &s in &closed_starts {
+            for &e in &closed_ends {
+                if s < e {
+                    let safe = resolve_safe_cut(&closed, RequestedRange::new(s, e).unwrap())
+                        .expect("snap pair must resolve");
+                    assert_eq!((safe.effective_start, safe.effective_end), (s, e));
+                }
+            }
+        }
+
+        let mixed_raw: Vec<RawFrameInput> = (0..30)
+            .map(|i| RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: i % 10 == 0,
+                gop_kind: match i {
+                    0 | 20 => GopKind::ClosedRandomAccess,
+                    10 => GopKind::OpenGopWithLeadingFrames,
+                    _ => GopKind::Unknown,
+                },
+            })
+            .collect();
+        let mixed = make_index(mixed_raw, 0, tb);
+        let mixed_starts = lossless_edge_snap_frames(&mixed, CutEdge::Start);
+        let mixed_ends = lossless_edge_snap_frames(&mixed, CutEdge::End);
+        assert_eq!(mixed_starts, vec![FrameIndex(0), FrameIndex(20)]);
+        assert_eq!(
+            mixed_ends,
+            vec![FrameIndex(10), FrameIndex(20), FrameIndex(30)]
+        );
+        for &s in &mixed_starts {
+            for &e in &mixed_ends {
+                if s < e {
+                    let safe = resolve_safe_cut(&mixed, RequestedRange::new(s, e).unwrap())
+                        .expect("mixed snap pair must resolve");
+                    assert_eq!((safe.effective_start, safe.effective_end), (s, e));
+                }
+            }
+        }
+
+        let open_first_raw: Vec<RawFrameInput> = (0..40)
+            .map(|i| RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: i % 10 == 0,
+                gop_kind: match i {
+                    0 | 30 => GopKind::OpenGopWithLeadingFrames,
+                    10 | 20 => GopKind::ClosedRandomAccess,
+                    _ => GopKind::Unknown,
+                },
+            })
+            .collect();
+        let open_first = make_index(open_first_raw, 0, tb);
+        assert_eq!(
+            lossless_edge_snap_frames(&open_first, CutEdge::Start),
+            vec![FrameIndex(0), FrameIndex(10), FrameIndex(20)]
+        );
+        assert_eq!(
+            lossless_edge_snap_frames(&open_first, CutEdge::End),
+            vec![
+                FrameIndex(10),
+                FrameIndex(20),
+                FrameIndex(30),
+                FrameIndex(40)
+            ]
+        );
+
+        let leading_raw: Vec<RawFrameInput> = (0..20)
+            .map(|i| RawFrameInput {
+                pts_ticks: i,
+                duration_ticks: 1,
+                is_keyframe: i == 3 || i == 13,
+                gop_kind: if i == 3 || i == 13 {
+                    GopKind::ClosedRandomAccess
+                } else {
+                    GopKind::Unknown
+                },
+            })
+            .collect();
+        let leading = make_index(leading_raw, 0, tb);
+        let leading_starts = lossless_edge_snap_frames(&leading, CutEdge::Start);
+        let leading_ends = lossless_edge_snap_frames(&leading, CutEdge::End);
+        assert_eq!(leading_starts, vec![FrameIndex(3), FrameIndex(13)]);
+        assert_eq!(leading_ends, vec![FrameIndex(13), FrameIndex(20)]);
+        for &s in &leading_starts {
+            for &e in &leading_ends {
+                if s < e {
+                    let safe = resolve_safe_cut(&leading, RequestedRange::new(s, e).unwrap())
+                        .expect("leading-frame snap pair must resolve");
+                    assert_eq!((safe.effective_start, safe.effective_end), (s, e));
+                }
+            }
+        }
     }
 }

@@ -17,6 +17,7 @@ pub struct UserPrefs {
     pub window_width: f32,
     pub window_height: f32,
     pub inspector_open: bool,
+    pub snap_to_keyframes: bool,
 }
 
 impl Default for UserPrefs {
@@ -27,6 +28,7 @@ impl Default for UserPrefs {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             inspector_open: true,
+            snap_to_keyframes: false,
         }
     }
 }
@@ -56,6 +58,7 @@ impl UserPrefs {
             window_width,
             window_height,
             inspector_open: self.inspector_open,
+            snap_to_keyframes: self.snap_to_keyframes,
         }
     }
 
@@ -63,8 +66,13 @@ impl UserPrefs {
     pub fn to_json(&self) -> String {
         let p = self.clone().clamped();
         format!(
-            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {}\n}}\n",
-            p.volume, p.muted, p.window_width, p.window_height, p.inspector_open
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {}\n}}\n",
+            p.volume,
+            p.muted,
+            p.window_width,
+            p.window_height,
+            p.inspector_open,
+            p.snap_to_keyframes
         )
     }
 
@@ -97,6 +105,7 @@ impl UserPrefs {
                 "window_width" => prefs.window_width = parser.parse_f64()? as f32,
                 "window_height" => prefs.window_height = parser.parse_f64()? as f32,
                 "inspector_open" => prefs.inspector_open = parser.parse_bool()?,
+                "snap_to_keyframes" => prefs.snap_to_keyframes = parser.parse_bool()?,
                 _ => parser.skip_value(0)?,
             }
 
@@ -411,12 +420,14 @@ mod tests {
             window_width: 1600.0,
             window_height: 920.0,
             inspector_open: false,
+            snap_to_keyframes: true,
         };
         let encoded = custom.to_json();
         let decoded = UserPrefs::from_json(&encoded).expect("valid prefs JSON");
         assert_eq!(decoded, custom);
 
         let def = UserPrefs::default();
+        assert!(!def.snap_to_keyframes);
         assert_eq!(UserPrefs::from_json(&def.to_json()).unwrap(), def);
     }
 
@@ -446,6 +457,7 @@ mod tests {
             window_width: f32::INFINITY,
             window_height: f32::NEG_INFINITY,
             inspector_open: false,
+            snap_to_keyframes: true,
         }
         .clamped();
         assert_eq!(non_finite.volume, DEFAULT_VOLUME);
@@ -453,6 +465,7 @@ mod tests {
         assert_eq!(non_finite.window_height, DEFAULT_WINDOW_HEIGHT);
         assert!(non_finite.muted);
         assert!(!non_finite.inspector_open);
+        assert!(non_finite.snap_to_keyframes);
     }
 
     #[test]
@@ -472,6 +485,7 @@ mod tests {
                 window_width: DEFAULT_WINDOW_WIDTH,
                 window_height: DEFAULT_WINDOW_HEIGHT,
                 inspector_open: false,
+                snap_to_keyframes: false,
             }
         );
         assert_eq!(UserPrefs::from_json("{}").unwrap(), UserPrefs::default());
@@ -486,6 +500,7 @@ mod tests {
             "42",
             r#"{"volume": "loud"}"#,
             r#"{"muted": 1}"#,
+            r#"{"snap_to_keyframes": 1}"#,
             r#"{"volume": 0.5} trailing"#,
             r#"{"volume": 0.5,}"#,
         ] {
@@ -513,6 +528,7 @@ mod tests {
             window_width: 1440.0,
             window_height: 900.0,
             inspector_open: true,
+            snap_to_keyframes: true,
         };
         first.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), first);
@@ -523,6 +539,7 @@ mod tests {
             window_width: 1120.0,
             window_height: 700.0,
             inspector_open: false,
+            snap_to_keyframes: false,
         };
         second.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), second);

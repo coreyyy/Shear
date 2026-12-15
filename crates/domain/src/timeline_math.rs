@@ -577,6 +577,7 @@ pub fn hit_test_trimmer(mx: f32, clips_px: &[(f32, f32)], active_idx: usize) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinSnapKind {
     Pin,
+    Keyframe,
     Playhead,
     Chapter,
 }
@@ -586,6 +587,8 @@ pub enum PinSnapKind {
 pub struct PinSnapConfig {
     pub pin_capture_px: f32,
     pub pin_release_px: f32,
+    pub keyframe_capture_px: f32,
+    pub keyframe_release_px: f32,
     pub playhead_capture_px: f32,
     pub playhead_release_px: f32,
     pub chapter_capture_px: f32,
@@ -597,6 +600,8 @@ impl Default for PinSnapConfig {
         Self {
             pin_capture_px: 14.0,
             pin_release_px: 18.0,
+            keyframe_capture_px: 10.0,
+            keyframe_release_px: 14.0,
             playhead_capture_px: 7.0,
             playhead_release_px: 10.0,
             chapter_capture_px: 8.0,
@@ -605,11 +610,20 @@ impl Default for PinSnapConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SnapTargets<'a> {
+    pub pins_sec: &'a [f64],
+    pub keyframes: &'a [(FrameIndex, f64)],
+    pub chapters_sec: &'a [f64],
+    pub playhead_sec: Option<f64>,
+}
+
 /// Result of resolving a pixel-invariant magnetic snap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PinSnapResult {
     pub sec: f64,
     pub kind: Option<PinSnapKind>,
+    pub keyframe: Option<FrameIndex>,
 }
 
 fn effective_snap_radii(capture_px: f32, release_px: f32) -> (f32, f32) {
@@ -627,13 +641,13 @@ fn effective_snap_radii(capture_px: f32, release_px: f32) -> (f32, f32) {
 }
 
 fn nearest_pixel_candidate(
-    values: &[f64],
+    values: impl IntoIterator<Item = f64>,
     raw_sec: f64,
     sec_per_px: f64,
     capture_px: f32,
     release_px: f32,
     locked_sec: Option<f64>,
-) -> Option<(f32, f64)> {
+) -> Option<(f32, usize, f64)> {
     const HYSTERESIS_MATCH_EPS_SEC: f64 = 1e-6;
     const TIE_EPS_PX: f32 = 1e-4;
 
@@ -642,8 +656,8 @@ fn nearest_pixel_candidate(
         return None;
     }
 
-    let mut best: Option<(f32, bool, f64)> = None;
-    for &candidate in values {
+    let mut best: Option<(f32, bool, usize, f64)> = None;
+    for (idx, candidate) in values.into_iter().enumerate() {
         if !candidate.is_finite() {
             continue;
         }
@@ -661,7 +675,7 @@ fn nearest_pixel_candidate(
 
         let better = match best {
             None => true,
-            Some((best_dist, best_locked, _)) => {
+            Some((best_dist, best_locked, _, _)) => {
                 dist_px + TIE_EPS_PX < best_dist
                     || ((dist_px - best_dist).abs() <= TIE_EPS_PX
                         && ((is_locked && !best_locked)
@@ -669,25 +683,23 @@ fn nearest_pixel_candidate(
             }
         };
         if better {
-            best = Some((dist_px, is_locked, candidate));
+            best = Some((dist_px, is_locked, idx, candidate));
         }
     }
 
-    best.map(|(dist_px, _, sec)| (dist_px, sec))
+    best.map(|(dist_px, _, idx, sec)| (dist_px, idx, sec))
 }
 
 /// Resolves zoom- and duration-invariant screen-pixel magnetic snapping with hysteresis.
 ///
-/// User-placed `Pin` targets strictly outrank `Chapter` and `Playhead` whenever a pin is within
-/// its capture/release radius. Between `Chapter` and `Playhead`, the closer target in screen
-/// pixels wins (ties break to `Chapter`).
+/// User-placed `Pin` targets strictly outrank automatic targets (`Keyframe`, `Chapter`, `Playhead`)
+/// whenever a pin is within its capture/release radius. Among automatic targets, the closer target
+/// in screen pixels wins (breaking ties `Keyframe > Chapter > Playhead`).
 #[must_use]
 pub fn resolve_pixel_snap(
     raw_sec: f64,
     sec_per_px: f64,
-    pins_sec: &[f64],
-    chapters_sec: &[f64],
-    playhead_sec: Option<f64>,
+    targets: SnapTargets<'_>,
     prev_snap: Option<(f64, PinSnapKind)>,
     cfg: PinSnapConfig,
 ) -> PinSnapResult {
@@ -697,6 +709,7 @@ pub fn resolve_pixel_snap(
         return PinSnapResult {
             sec: raw_sec,
             kind: None,
+            keyframe: None,
         };
     }
 
@@ -704,8 +717,8 @@ pub fn resolve_pixel_snap(
         prev_snap.and_then(|(sec, prev_kind)| (prev_kind == kind).then_some(sec))
     };
 
-    if let Some((_, pin_sec)) = nearest_pixel_candidate(
-        pins_sec,
+    if let Some((_, _, pin_sec)) = nearest_pixel_candidate(
+        targets.pins_sec.iter().copied(),
         raw_sec,
         sec_per_px,
         cfg.pin_capture_px,
@@ -715,11 +728,20 @@ pub fn resolve_pixel_snap(
         return PinSnapResult {
             sec: pin_sec,
             kind: Some(PinSnapKind::Pin),
+            keyframe: None,
         };
     }
 
+    let best_keyframe = nearest_pixel_candidate(
+        targets.keyframes.iter().map(|&(_, sec)| sec),
+        raw_sec,
+        sec_per_px,
+        cfg.keyframe_capture_px,
+        cfg.keyframe_release_px,
+        locked_for(PinSnapKind::Keyframe),
+    );
     let best_chapter = nearest_pixel_candidate(
-        chapters_sec,
+        targets.chapters_sec.iter().copied(),
         raw_sec,
         sec_per_px,
         cfg.chapter_capture_px,
@@ -727,7 +749,7 @@ pub fn resolve_pixel_snap(
         locked_for(PinSnapKind::Chapter),
     );
     let best_playhead = nearest_pixel_candidate(
-        playhead_sec.as_slice(),
+        targets.playhead_sec,
         raw_sec,
         sec_per_px,
         cfg.playhead_capture_px,
@@ -735,31 +757,29 @@ pub fn resolve_pixel_snap(
         locked_for(PinSnapKind::Playhead),
     );
 
-    match (best_chapter, best_playhead) {
-        (Some((ch_dist, ch_sec)), Some((ph_dist, ph_sec))) => {
-            if ch_dist <= ph_dist + TIE_EPS_PX {
-                PinSnapResult {
-                    sec: ch_sec,
-                    kind: Some(PinSnapKind::Chapter),
-                }
-            } else {
-                PinSnapResult {
-                    sec: ph_sec,
-                    kind: Some(PinSnapKind::Playhead),
-                }
-            }
+    let mut best: Option<(f32, usize, f64, PinSnapKind)> = None;
+    for (candidate, kind) in [
+        (best_keyframe, PinSnapKind::Keyframe),
+        (best_chapter, PinSnapKind::Chapter),
+        (best_playhead, PinSnapKind::Playhead),
+    ] {
+        if let Some((dist_px, idx, sec)) = candidate
+            && best.is_none_or(|(best_dist, _, _, _)| dist_px + TIE_EPS_PX < best_dist)
+        {
+            best = Some((dist_px, idx, sec, kind));
         }
-        (Some((_, ch_sec)), None) => PinSnapResult {
-            sec: ch_sec,
-            kind: Some(PinSnapKind::Chapter),
+    }
+
+    match best {
+        Some((_, idx, sec, kind)) => PinSnapResult {
+            sec,
+            kind: Some(kind),
+            keyframe: (kind == PinSnapKind::Keyframe).then(|| targets.keyframes[idx].0),
         },
-        (None, Some((_, ph_sec))) => PinSnapResult {
-            sec: ph_sec,
-            kind: Some(PinSnapKind::Playhead),
-        },
-        (None, None) => PinSnapResult {
+        None => PinSnapResult {
             sec: raw_sec,
             kind: None,
+            keyframe: None,
         },
     }
 }
@@ -1488,6 +1508,11 @@ mod tests {
 
         for duration_sec in [10.0_f64, 60.0, 7200.0] {
             let pin = duration_sec * 0.5;
+            let pins = [pin];
+            let targets = SnapTargets {
+                pins_sec: &pins,
+                ..SnapTargets::default()
+            };
             for zoom in [1.0_f64, 8.0, 64.0] {
                 let sec_per_px = (duration_sec / zoom) / timeline_width_px;
 
@@ -1496,9 +1521,7 @@ mod tests {
                     let at_13 = resolve_pixel_snap(
                         pin + sign * 13.0 * sec_per_px,
                         sec_per_px,
-                        &[pin],
-                        &[],
-                        None,
+                        targets,
                         None,
                         cfg,
                     );
@@ -1507,25 +1530,24 @@ mod tests {
                         Some(PinSnapKind::Pin),
                         "duration={duration_sec} zoom={zoom} sign={sign}"
                     );
+                    assert_eq!(at_13.keyframe, None);
                     assert!((at_13.sec - pin).abs() < 1e-12);
 
                     // 15px away does NOT capture fresh Pin (> 14px).
                     let raw_15 = pin + sign * 15.0 * sec_per_px;
-                    let at_15 =
-                        resolve_pixel_snap(raw_15, sec_per_px, &[pin], &[], None, None, cfg);
+                    let at_15 = resolve_pixel_snap(raw_15, sec_per_px, targets, None, cfg);
                     assert_eq!(
                         at_15.kind, None,
                         "duration={duration_sec} zoom={zoom} sign={sign}"
                     );
+                    assert_eq!(at_15.keyframe, None);
                     assert!((at_15.sec - raw_15).abs() < 1e-12);
 
                     // 17px away STAYS locked via hysteresis when previously snapped to this Pin (<= 18px).
                     let at_17 = resolve_pixel_snap(
                         pin + sign * 17.0 * sec_per_px,
                         sec_per_px,
-                        &[pin],
-                        &[],
-                        None,
+                        targets,
                         Some((pin, PinSnapKind::Pin)),
                         cfg,
                     );
@@ -1534,6 +1556,7 @@ mod tests {
                         Some(PinSnapKind::Pin),
                         "duration={duration_sec} zoom={zoom} sign={sign}"
                     );
+                    assert_eq!(at_17.keyframe, None);
                     assert!((at_17.sec - pin).abs() < 1e-12);
 
                     // 19px away breaks free past hysteresis release radius (> 18px).
@@ -1541,9 +1564,7 @@ mod tests {
                     let at_19 = resolve_pixel_snap(
                         raw_19,
                         sec_per_px,
-                        &[pin],
-                        &[],
-                        None,
+                        targets,
                         Some((pin, PinSnapKind::Pin)),
                         cfg,
                     );
@@ -1551,6 +1572,7 @@ mod tests {
                         at_19.kind, None,
                         "duration={duration_sec} zoom={zoom} sign={sign}"
                     );
+                    assert_eq!(at_19.keyframe, None);
                     assert!((at_19.sec - raw_19).abs() < 1e-12);
                 }
             }
@@ -1567,208 +1589,353 @@ mod tests {
         let playhead = 48.8; // 1px away from raw = 48.7
         let chapter = 48.9; // 2px away from raw = 48.7
         let raw = 48.7; // 13px away from pin
-        let res = resolve_pixel_snap(
-            raw,
-            sec_per_px,
-            &[pin],
-            &[chapter],
-            Some(playhead),
-            None,
-            cfg,
-        );
+        let pin_targets = SnapTargets {
+            pins_sec: &[pin],
+            chapters_sec: &[chapter],
+            playhead_sec: Some(playhead),
+            ..SnapTargets::default()
+        };
+        let res = resolve_pixel_snap(raw, sec_per_px, pin_targets, None, cfg);
         assert_eq!(res.kind, Some(PinSnapKind::Pin));
+        assert_eq!(res.keyframe, None);
         assert!((res.sec - pin).abs() < 1e-12);
 
         // Pin also takes over cleanly when currently hysteresis-locked to Playhead or Chapter.
         let takeover_from_ph = resolve_pixel_snap(
             raw,
             sec_per_px,
-            &[pin],
-            &[chapter],
-            Some(playhead),
+            pin_targets,
             Some((playhead, PinSnapKind::Playhead)),
             cfg,
         );
         assert_eq!(takeover_from_ph.kind, Some(PinSnapKind::Pin));
+        assert_eq!(takeover_from_ph.keyframe, None);
         assert!((takeover_from_ph.sec - pin).abs() < 1e-12);
 
         let takeover_from_ch = resolve_pixel_snap(
             raw,
             sec_per_px,
-            &[pin],
-            &[chapter],
-            Some(playhead),
+            pin_targets,
             Some((chapter, PinSnapKind::Chapter)),
             cfg,
         );
         assert_eq!(takeover_from_ch.kind, Some(PinSnapKind::Pin));
+        assert_eq!(takeover_from_ch.keyframe, None);
         assert!((takeover_from_ch.sec - pin).abs() < 1e-12);
 
         // Gentle Playhead snap: captures at 6px, misses at 8px, stays locked at 9px, breaks at 11px.
         let ph = 30.0;
-        let ph_6 = resolve_pixel_snap(
-            ph + 6.0 * sec_per_px,
-            sec_per_px,
-            &[],
-            &[],
-            Some(ph),
-            None,
-            cfg,
-        );
+        let ph_targets = SnapTargets {
+            playhead_sec: Some(ph),
+            ..SnapTargets::default()
+        };
+        let ph_6 = resolve_pixel_snap(ph + 6.0 * sec_per_px, sec_per_px, ph_targets, None, cfg);
         assert_eq!(ph_6.kind, Some(PinSnapKind::Playhead));
+        assert_eq!(ph_6.keyframe, None);
         assert!((ph_6.sec - ph).abs() < 1e-12);
 
-        let ph_8 = resolve_pixel_snap(
-            ph + 8.0 * sec_per_px,
-            sec_per_px,
-            &[],
-            &[],
-            Some(ph),
-            None,
-            cfg,
-        );
+        let ph_8 = resolve_pixel_snap(ph + 8.0 * sec_per_px, sec_per_px, ph_targets, None, cfg);
         assert_eq!(ph_8.kind, None);
+        assert_eq!(ph_8.keyframe, None);
 
         let ph_9_locked = resolve_pixel_snap(
             ph + 9.0 * sec_per_px,
             sec_per_px,
-            &[],
-            &[],
-            Some(ph),
+            ph_targets,
             Some((ph, PinSnapKind::Playhead)),
             cfg,
         );
         assert_eq!(ph_9_locked.kind, Some(PinSnapKind::Playhead));
+        assert_eq!(ph_9_locked.keyframe, None);
         assert!((ph_9_locked.sec - ph).abs() < 1e-12);
 
         let ph_11_break = resolve_pixel_snap(
             ph + 11.0 * sec_per_px,
             sec_per_px,
-            &[],
-            &[],
-            Some(ph),
+            ph_targets,
             Some((ph, PinSnapKind::Playhead)),
             cfg,
         );
         assert_eq!(ph_11_break.kind, None);
+        assert_eq!(ph_11_break.keyframe, None);
 
         // Between Chapter and Playhead (no Pin in range): closer pixel wins, ties break to Chapter.
         let ch_closer = resolve_pixel_snap(
             20.0,
             sec_per_px,
-            &[],
-            &[20.3],    // 3px
-            Some(19.5), // 5px
+            SnapTargets {
+                chapters_sec: &[20.3],    // 3px
+                playhead_sec: Some(19.5), // 5px
+                ..SnapTargets::default()
+            },
             None,
             cfg,
         );
         assert_eq!(ch_closer.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(ch_closer.keyframe, None);
 
         let ph_closer = resolve_pixel_snap(
             20.0,
             sec_per_px,
-            &[],
-            &[20.6],    // 6px
-            Some(19.7), // 3px
+            SnapTargets {
+                chapters_sec: &[20.6],    // 6px
+                playhead_sec: Some(19.7), // 3px
+                ..SnapTargets::default()
+            },
             None,
             cfg,
         );
         assert_eq!(ph_closer.kind, Some(PinSnapKind::Playhead));
+        assert_eq!(ph_closer.keyframe, None);
 
         let ch_ph_tie = resolve_pixel_snap(
             20.0,
             sec_per_px,
-            &[],
-            &[20.4],    // 4px
-            Some(19.6), // 4px
+            SnapTargets {
+                chapters_sec: &[20.4],    // 4px
+                playhead_sec: Some(19.6), // 4px
+                ..SnapTargets::default()
+            },
             None,
             cfg,
         );
         assert_eq!(ch_ph_tie.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(ch_ph_tie.keyframe, None);
 
         // Chapter hysteresis: captures at 7px, misses at 9px, holds at 10px, breaks at 12px.
         let ch = 40.0;
-        assert_eq!(
-            resolve_pixel_snap(
-                ch + 7.0 * sec_per_px,
-                sec_per_px,
-                &[],
-                &[ch],
-                None,
-                None,
-                cfg
-            )
-            .kind,
-            Some(PinSnapKind::Chapter)
+        let ch_targets = SnapTargets {
+            chapters_sec: &[ch],
+            ..SnapTargets::default()
+        };
+        let ch_7 = resolve_pixel_snap(ch + 7.0 * sec_per_px, sec_per_px, ch_targets, None, cfg);
+        assert_eq!(ch_7.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(ch_7.keyframe, None);
+
+        let ch_9 = resolve_pixel_snap(ch + 9.0 * sec_per_px, sec_per_px, ch_targets, None, cfg);
+        assert_eq!(ch_9.kind, None);
+        assert_eq!(ch_9.keyframe, None);
+
+        let ch_10 = resolve_pixel_snap(
+            ch + 10.0 * sec_per_px,
+            sec_per_px,
+            ch_targets,
+            Some((ch, PinSnapKind::Chapter)),
+            cfg,
         );
-        assert_eq!(
-            resolve_pixel_snap(
-                ch + 9.0 * sec_per_px,
-                sec_per_px,
-                &[],
-                &[ch],
-                None,
-                None,
-                cfg
-            )
-            .kind,
-            None
+        assert_eq!(ch_10.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(ch_10.keyframe, None);
+
+        let ch_12 = resolve_pixel_snap(
+            ch + 12.0 * sec_per_px,
+            sec_per_px,
+            ch_targets,
+            Some((ch, PinSnapKind::Chapter)),
+            cfg,
         );
-        assert_eq!(
-            resolve_pixel_snap(
-                ch + 10.0 * sec_per_px,
-                sec_per_px,
-                &[],
-                &[ch],
-                None,
-                Some((ch, PinSnapKind::Chapter)),
-                cfg,
-            )
-            .kind,
-            Some(PinSnapKind::Chapter)
-        );
-        assert_eq!(
-            resolve_pixel_snap(
-                ch + 12.0 * sec_per_px,
-                sec_per_px,
-                &[],
-                &[ch],
-                None,
-                Some((ch, PinSnapKind::Chapter)),
-                cfg,
-            )
-            .kind,
-            None
-        );
+        assert_eq!(ch_12.kind, None);
+        assert_eq!(ch_12.keyframe, None);
 
         // Removed pin never holds a stale hysteresis lock.
         let removed_pin = resolve_pixel_snap(
             pin + 1.0 * sec_per_px,
             sec_per_px,
-            &[],
-            &[],
-            None,
+            SnapTargets::default(),
             Some((pin, PinSnapKind::Pin)),
             cfg,
         );
         assert_eq!(removed_pin.kind, None);
+        assert_eq!(removed_pin.keyframe, None);
         assert!((removed_pin.sec - (pin + sec_per_px)).abs() < 1e-12);
 
         // Guard non-finite raw_sec and invalid sec_per_px.
-        let nan_raw = resolve_pixel_snap(f64::NAN, sec_per_px, &[10.0], &[], None, None, cfg);
-        assert!(nan_raw.sec.is_nan() && nan_raw.kind.is_none());
-        assert_eq!(
-            resolve_pixel_snap(10.0, 0.0, &[10.0], &[], None, None, cfg).kind,
-            None
+        let single_pin = SnapTargets {
+            pins_sec: &[10.0],
+            ..SnapTargets::default()
+        };
+        let nan_raw = resolve_pixel_snap(f64::NAN, sec_per_px, single_pin, None, cfg);
+        assert!(nan_raw.sec.is_nan() && nan_raw.kind.is_none() && nan_raw.keyframe.is_none());
+        for bad_sec_per_px in [0.0, -0.1, f64::NAN] {
+            let res = resolve_pixel_snap(10.0, bad_sec_per_px, single_pin, None, cfg);
+            assert_eq!(res.kind, None);
+            assert_eq!(res.keyframe, None);
+        }
+    }
+
+    #[test]
+    fn resolve_pixel_snap_supports_keyframes_with_hysteresis_and_target_priority() {
+        let cfg = PinSnapConfig::default();
+        let timeline_width_px = 900.0;
+        let kf_frame = FrameIndex(120);
+
+        for duration_sec in [10.0_f64, 60.0, 7200.0] {
+            let kf = duration_sec * 0.5;
+            let kfs = [(kf_frame, kf)];
+            let targets = SnapTargets {
+                keyframes: &kfs,
+                ..SnapTargets::default()
+            };
+            for zoom in [1.0_f64, 8.0, 64.0] {
+                let sec_per_px = (duration_sec / zoom) / timeline_width_px;
+                for sign in [-1.0_f64, 1.0] {
+                    let at_9 = resolve_pixel_snap(
+                        kf + sign * 9.0 * sec_per_px,
+                        sec_per_px,
+                        targets,
+                        None,
+                        cfg,
+                    );
+                    assert_eq!(at_9.kind, Some(PinSnapKind::Keyframe));
+                    assert_eq!(at_9.keyframe, Some(kf_frame));
+                    assert!((at_9.sec - kf).abs() < 1e-12);
+
+                    let raw_11 = kf + sign * 11.0 * sec_per_px;
+                    let at_11 = resolve_pixel_snap(raw_11, sec_per_px, targets, None, cfg);
+                    assert_eq!(at_11.kind, None);
+                    assert_eq!(at_11.keyframe, None);
+                    assert!((at_11.sec - raw_11).abs() < 1e-12);
+
+                    let at_13_locked = resolve_pixel_snap(
+                        kf + sign * 13.0 * sec_per_px,
+                        sec_per_px,
+                        targets,
+                        Some((kf, PinSnapKind::Keyframe)),
+                        cfg,
+                    );
+                    assert_eq!(at_13_locked.kind, Some(PinSnapKind::Keyframe));
+                    assert_eq!(at_13_locked.keyframe, Some(kf_frame));
+                    assert!((at_13_locked.sec - kf).abs() < 1e-12);
+
+                    let raw_15 = kf + sign * 15.0 * sec_per_px;
+                    let at_15_break = resolve_pixel_snap(
+                        raw_15,
+                        sec_per_px,
+                        targets,
+                        Some((kf, PinSnapKind::Keyframe)),
+                        cfg,
+                    );
+                    assert_eq!(at_15_break.kind, None);
+                    assert_eq!(at_15_break.keyframe, None);
+                    assert!((at_15_break.sec - raw_15).abs() < 1e-12);
+                }
+            }
+        }
+
+        let sec_per_px = 0.1;
+        let pin = 50.0;
+        let kf = 48.8;
+        let raw = 48.7;
+        let pin_wins = resolve_pixel_snap(
+            raw,
+            sec_per_px,
+            SnapTargets {
+                pins_sec: &[pin],
+                keyframes: &[(FrameIndex(50), kf)],
+                ..SnapTargets::default()
+            },
+            Some((kf, PinSnapKind::Keyframe)),
+            cfg,
         );
-        assert_eq!(
-            resolve_pixel_snap(10.0, -0.1, &[10.0], &[], None, None, cfg).kind,
-            None
+        assert_eq!(pin_wins.kind, Some(PinSnapKind::Pin));
+        assert_eq!(pin_wins.keyframe, None);
+        assert!((pin_wins.sec - pin).abs() < 1e-12);
+
+        let kf_wins = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                keyframes: &[
+                    (FrameIndex(10), 18.0),
+                    (FrameIndex(20), 20.2),
+                    (FrameIndex(30), 22.0),
+                ],
+                chapters_sec: &[19.5],
+                playhead_sec: Some(20.6),
+                ..SnapTargets::default()
+            },
+            None,
+            cfg,
         );
-        assert_eq!(
-            resolve_pixel_snap(10.0, f64::NAN, &[10.0], &[], None, None, cfg).kind,
-            None
+        assert_eq!(kf_wins.kind, Some(PinSnapKind::Keyframe));
+        assert_eq!(kf_wins.keyframe, Some(FrameIndex(20)));
+        assert!((kf_wins.sec - 20.2).abs() < 1e-12);
+
+        let ch_wins = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                keyframes: &[(FrameIndex(19), 19.4)],
+                chapters_sec: &[20.2],
+                playhead_sec: Some(20.5),
+                ..SnapTargets::default()
+            },
+            None,
+            cfg,
         );
+        assert_eq!(ch_wins.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(ch_wins.keyframe, None);
+        assert!((ch_wins.sec - 20.2).abs() < 1e-12);
+
+        let ph_wins = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                keyframes: &[(FrameIndex(19), 19.4)],
+                chapters_sec: &[20.5],
+                playhead_sec: Some(20.2),
+                ..SnapTargets::default()
+            },
+            None,
+            cfg,
+        );
+        assert_eq!(ph_wins.kind, Some(PinSnapKind::Playhead));
+        assert_eq!(ph_wins.keyframe, None);
+        assert!((ph_wins.sec - 20.2).abs() < 1e-12);
+
+        let kf_ch_tie = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                keyframes: &[(FrameIndex(42), 20.4)],
+                chapters_sec: &[19.6],
+                playhead_sec: Some(19.6),
+                ..SnapTargets::default()
+            },
+            None,
+            cfg,
+        );
+        assert_eq!(kf_ch_tie.kind, Some(PinSnapKind::Keyframe));
+        assert_eq!(kf_ch_tie.keyframe, Some(FrameIndex(42)));
+        assert!((kf_ch_tie.sec - 20.4).abs() < 1e-12);
+
+        let kf_ph_tie = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                keyframes: &[(FrameIndex(42), 20.4)],
+                playhead_sec: Some(19.6),
+                ..SnapTargets::default()
+            },
+            None,
+            cfg,
+        );
+        assert_eq!(kf_ph_tie.kind, Some(PinSnapKind::Keyframe));
+        assert_eq!(kf_ph_tie.keyframe, Some(FrameIndex(42)));
+        assert!((kf_ph_tie.sec - 20.4).abs() < 1e-12);
+
+        let off = resolve_pixel_snap(
+            20.0,
+            sec_per_px,
+            SnapTargets {
+                chapters_sec: &[20.5],
+                ..SnapTargets::default()
+            },
+            Some((20.0, PinSnapKind::Keyframe)),
+            cfg,
+        );
+        assert_eq!(off.kind, Some(PinSnapKind::Chapter));
+        assert_eq!(off.keyframe, None);
+        assert!((off.sec - 20.5).abs() < 1e-12);
     }
 
     #[test]
