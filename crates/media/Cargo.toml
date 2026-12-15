@@ -1,0 +1,18 @@
+[package]
+name = "shear-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Single-owner media actors for Shear: fast indexer, mpv playback, lossless remuxer, verifier, waveforms, and thumbnails"
+
+[dependencies]
+shear-domain = { path = "../domain" }
+shear-media-sys = { path = "../media-sys" }
+
+[dev-dependencies]
+shear-win-platform = { path = "../win-platform" }
+
+[lints]
+workspace = true

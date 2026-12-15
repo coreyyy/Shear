@@ -1,0 +1,11 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/DELAYLOAD:avutil-61.dll",
+    "-C", "link-arg=/DELAYLOAD:avcodec-63.dll",
+    "-C", "link-arg=/DELAYLOAD:avformat-63.dll",
+    "-C", "link-arg=/DELAYLOAD:avfilter-12.dll",
+    "-C", "link-arg=/DELAYLOAD:swscale-10.dll",
+    "-C", "link-arg=/DELAYLOAD:swresample-7.dll",
+    "-C", "link-arg=/IGNORE:4199",
+]

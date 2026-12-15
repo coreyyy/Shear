@@ -1,0 +1,549 @@
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_VOLUME: f64 = 0.75;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+
+pub const MIN_WINDOW_WIDTH: f32 = 960.0;
+pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 640.0;
+pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserPrefs {
+    pub volume: f64,
+    pub muted: bool,
+    pub window_width: f32,
+    pub window_height: f32,
+    pub inspector_open: bool,
+}
+
+impl Default for UserPrefs {
+    fn default() -> Self {
+        Self {
+            volume: DEFAULT_VOLUME,
+            muted: false,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
+            inspector_open: true,
+        }
+    }
+}
+
+impl UserPrefs {
+    #[must_use]
+    pub fn clamped(self) -> Self {
+        let volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_VOLUME
+        };
+        let window_width = if self.window_width.is_finite() {
+            self.window_width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+        } else {
+            DEFAULT_WINDOW_WIDTH
+        };
+        let window_height = if self.window_height.is_finite() {
+            self.window_height
+                .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+        } else {
+            DEFAULT_WINDOW_HEIGHT
+        };
+        Self {
+            volume,
+            muted: self.muted,
+            window_width,
+            window_height,
+            inspector_open: self.inspector_open,
+        }
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        let p = self.clone().clamped();
+        format!(
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {}\n}}\n",
+            p.volume, p.muted, p.window_width, p.window_height, p.inspector_open
+        )
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, &'static str> {
+        let mut parser = JsonParser::new(raw);
+        parser.skip_ws();
+        parser.expect_byte(b'{')?;
+        parser.skip_ws();
+
+        let mut prefs = Self::default();
+        if parser.peek() == Some(b'}') {
+            parser.pos += 1;
+            parser.skip_ws();
+            if !parser.is_eof() {
+                return Err("trailing characters after JSON object");
+            }
+            return Ok(prefs.clamped());
+        }
+
+        loop {
+            parser.skip_ws();
+            let key = parser.parse_string()?;
+            parser.skip_ws();
+            parser.expect_byte(b':')?;
+            parser.skip_ws();
+
+            match key.as_str() {
+                "volume" => prefs.volume = parser.parse_f64()?,
+                "muted" => prefs.muted = parser.parse_bool()?,
+                "window_width" => prefs.window_width = parser.parse_f64()? as f32,
+                "window_height" => prefs.window_height = parser.parse_f64()? as f32,
+                "inspector_open" => prefs.inspector_open = parser.parse_bool()?,
+                _ => parser.skip_value(0)?,
+            }
+
+            parser.skip_ws();
+            match parser.peek() {
+                Some(b',') => {
+                    parser.pos += 1;
+                }
+                Some(b'}') => {
+                    parser.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or '}' in JSON object"),
+            }
+        }
+
+        parser.skip_ws();
+        if !parser.is_eof() {
+            return Err("trailing characters after JSON object");
+        }
+        Ok(prefs.clamped())
+    }
+
+    #[must_use]
+    pub fn load_from_path(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| Self::from_json(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = self.to_json();
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, &body).is_ok() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        std::fs::write(path, body)
+    }
+}
+
+#[must_use]
+pub fn prefs_path_from(local_appdata: Option<&OsStr>, fallback: &Path) -> PathBuf {
+    local_appdata
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("Shear").join("prefs.json"))
+        .unwrap_or_else(|| fallback.join("shear-prefs.json"))
+}
+
+#[must_use]
+pub fn default_prefs_path() -> PathBuf {
+    let local_appdata = std::env::var_os("LOCALAPPDATA");
+    prefs_path_from(local_appdata.as_deref(), &std::env::temp_dir())
+}
+
+const MAX_SKIP_DEPTH: usize = 16;
+
+struct JsonParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        Self {
+            src: stripped.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), &'static str> {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err("unexpected token")
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        self.expect_byte(b'"')?;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self.peek().ok_or("unterminated string escape")?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .src
+                                .get(self.pos..self.pos + 4)
+                                .ok_or("truncated unicode escape")?;
+                            self.pos += 4;
+                            let hex_str =
+                                std::str::from_utf8(hex).map_err(|_| "invalid unicode escape")?;
+                            let code = u32::from_str_radix(hex_str, 16)
+                                .map_err(|_| "invalid unicode hex")?;
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        _ => return Err("invalid string escape"),
+                    }
+                }
+                c if c < 0x20 => return Err("unescaped control character in string"),
+                first => {
+                    // Decode UTF-8 char from `&self.src[self.pos - 1..]`.
+                    let start = self.pos - 1;
+                    let len = if first < 0x80 {
+                        1
+                    } else if first & 0xE0 == 0xC0 {
+                        2
+                    } else if first & 0xF0 == 0xE0 {
+                        3
+                    } else if first & 0xF8 == 0xF0 {
+                        4
+                    } else {
+                        return Err("invalid utf-8 in string");
+                    };
+                    let slice = self
+                        .src
+                        .get(start..start + len)
+                        .ok_or("truncated utf-8 in string")?;
+                    let s = std::str::from_utf8(slice).map_err(|_| "invalid utf-8 in string")?;
+                    out.push_str(s);
+                    self.pos = start + len;
+                }
+            }
+        }
+        Err("unterminated JSON string")
+    }
+
+    fn parse_bool(&mut self) -> Result<bool, &'static str> {
+        if self.src[self.pos..].starts_with(b"true") {
+            self.pos += 4;
+            Ok(true)
+        } else if self.src[self.pos..].starts_with(b"false") {
+            self.pos += 5;
+            Ok(false)
+        } else {
+            Err("expected JSON boolean")
+        }
+    }
+
+    fn parse_f64(&mut self) -> Result<f64, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("expected JSON number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit after decimal point");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("expected digit in exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice =
+            std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| "invalid number utf-8")?;
+        let val = slice.parse::<f64>().map_err(|_| "invalid f64 number")?;
+        if !val.is_finite() {
+            return Err("non-finite JSON number");
+        }
+        Ok(val)
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Result<(), &'static str> {
+        if depth > MAX_SKIP_DEPTH {
+            return Err("JSON nesting too deep");
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.parse_string()?;
+                Ok(())
+            }
+            Some(b't' | b'f') => {
+                let _ = self.parse_bool()?;
+                Ok(())
+            }
+            Some(b'n') => {
+                if self.src[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(())
+                } else {
+                    Err("invalid null token")
+                }
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                let _ = self.parse_f64()?;
+                Ok(())
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or ']' in array"),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    let _ = self.parse_string()?;
+                    self.skip_ws();
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err("expected ',' or '}' in nested object"),
+                    }
+                }
+            }
+            _ => Err("unexpected JSON value"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_prefs_round_trip_serialize_and_deserialize() {
+        let custom = UserPrefs {
+            volume: 0.42,
+            muted: true,
+            window_width: 1600.0,
+            window_height: 920.0,
+            inspector_open: false,
+        };
+        let encoded = custom.to_json();
+        let decoded = UserPrefs::from_json(&encoded).expect("valid prefs JSON");
+        assert_eq!(decoded, custom);
+
+        let def = UserPrefs::default();
+        assert_eq!(UserPrefs::from_json(&def.to_json()).unwrap(), def);
+    }
+
+    #[test]
+    fn user_prefs_clamps_out_of_range_and_non_finite_values() {
+        let raw = r#"{
+            "volume": 2.5,
+            "muted": false,
+            "window_width": 400.0,
+            "window_height": 9999.0,
+            "inspector_open": true
+        }"#;
+        let parsed = UserPrefs::from_json(raw).expect("valid out-of-range JSON");
+        assert_eq!(parsed.volume, 1.0);
+        assert_eq!(parsed.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(parsed.window_height, MAX_WINDOW_HEIGHT);
+
+        let neg = r#"{ "volume": -0.5, "window_width": 5000, "window_height": -100 }"#;
+        let parsed_neg = UserPrefs::from_json(neg).expect("valid negative JSON");
+        assert_eq!(parsed_neg.volume, 0.0);
+        assert_eq!(parsed_neg.window_width, MAX_WINDOW_WIDTH);
+        assert_eq!(parsed_neg.window_height, MIN_WINDOW_HEIGHT);
+
+        let non_finite = UserPrefs {
+            volume: f64::NAN,
+            muted: true,
+            window_width: f32::INFINITY,
+            window_height: f32::NEG_INFINITY,
+            inspector_open: false,
+        }
+        .clamped();
+        assert_eq!(non_finite.volume, DEFAULT_VOLUME);
+        assert_eq!(non_finite.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(non_finite.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert!(non_finite.muted);
+        assert!(!non_finite.inspector_open);
+    }
+
+    #[test]
+    fn user_prefs_partial_and_unknown_fields_preserve_defaults() {
+        let raw = r#"{
+            "unknown_nested": {"a": [1, true, null, "hi"]},
+            "volume": 0.35,
+            "inspector_open": false,
+            "future_flag": true
+        }"#;
+        let parsed = UserPrefs::from_json(raw).expect("forward-compatible JSON");
+        assert_eq!(
+            parsed,
+            UserPrefs {
+                volume: 0.35,
+                muted: false,
+                window_width: DEFAULT_WINDOW_WIDTH,
+                window_height: DEFAULT_WINDOW_HEIGHT,
+                inspector_open: false,
+            }
+        );
+        assert_eq!(UserPrefs::from_json("{}").unwrap(), UserPrefs::default());
+    }
+
+    #[test]
+    fn user_prefs_corrupt_or_missing_falls_back_to_default() {
+        for bad in [
+            "",
+            "{broken",
+            "[]",
+            "42",
+            r#"{"volume": "loud"}"#,
+            r#"{"muted": 1}"#,
+            r#"{"volume": 0.5} trailing"#,
+            r#"{"volume": 0.5,}"#,
+        ] {
+            assert!(
+                UserPrefs::from_json(bad).is_err(),
+                "expected error for corrupt JSON: {bad:?}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("shear_prefs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let missing = dir.join("missing.json");
+        assert_eq!(UserPrefs::load_from_path(&missing), UserPrefs::default());
+
+        let corrupt = dir.join("corrupt.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        assert_eq!(UserPrefs::load_from_path(&corrupt), UserPrefs::default());
+
+        // Disk save + overwrite round-trip
+        let path = dir.join("prefs.json");
+        let first = UserPrefs {
+            volume: 0.6,
+            muted: false,
+            window_width: 1440.0,
+            window_height: 900.0,
+            inspector_open: true,
+        };
+        first.save_to_path(&path).unwrap();
+        assert_eq!(UserPrefs::load_from_path(&path), first);
+
+        let second = UserPrefs {
+            volume: 0.25,
+            muted: true,
+            window_width: 1120.0,
+            window_height: 700.0,
+            inspector_open: false,
+        };
+        second.save_to_path(&path).unwrap();
+        assert_eq!(UserPrefs::load_from_path(&path), second);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_path_uses_local_appdata_and_falls_back_to_temp() {
+        let fallback = Path::new(r"C:\Temp");
+        assert_eq!(
+            prefs_path_from(Some(OsStr::new(r"C:\Users\alice\AppData\Local")), fallback),
+            PathBuf::from(r"C:\Users\alice\AppData\Local\Shear\prefs.json")
+        );
+        assert_eq!(
+            prefs_path_from(Some(OsStr::new("")), fallback),
+            PathBuf::from(r"C:\Temp\shear-prefs.json")
+        );
+        assert_eq!(
+            prefs_path_from(None, fallback),
+            PathBuf::from(r"C:\Temp\shear-prefs.json")
+        );
+    }
+}

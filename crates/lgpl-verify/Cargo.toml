@@ -1,0 +1,11 @@
+[package]
+name = "shear-lgpl-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Automated PE32+ import, LGPL license, and D3D11VA hardware decode verifier for Shear media DLLs"
+
+[lints]
+workspace = true

@@ -1,0 +1,90 @@
+name: Build and Verify LGPL Media Stack (Windows x64)
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/build-media-lgpl.sh'
+      - 'crates/lgpl-verify/**'
+      - '.github/workflows/media-lgpl.yml'
+
+concurrency:
+  group: media-lgpl-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-media-windows-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux cross-build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            cmake nasm pkg-config python3-venv python3-pip g++ make \
+            autoconf automake libtool m4 patch unzip bison flex gperf \
+            ca-certificates curl git xz-utils
+
+      - name: Cross-compile shared LGPL FFmpeg 9.1 and libmpv 0.42.0
+        run: |
+          chmod +x scripts/build-media-lgpl.sh
+          scripts/build-media-lgpl.sh "$GITHUB_WORKSPACE/dist-media-x64"
+
+      - name: Package exact LGPL source archive bundle
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist-lgpl-sources"
+          cp /tmp/shear-media-lgpl/src/ffmpeg-*.tar.xz "$GITHUB_WORKSPACE/dist-lgpl-sources/"
+          tar -cJf "$GITHUB_WORKSPACE/dist-lgpl-sources/mpv-0.42.0-src.tar.xz" -C /tmp/shear-media-lgpl/src mpv
+          tar -cJf "$GITHUB_WORKSPACE/dist-lgpl-sources/libplacebo-7.387.0-src.tar.xz" -C /tmp/shear-media-lgpl/src libplacebo
+          tar -cJf "$GITHUB_WORKSPACE/dist-lgpl-sources/fribidi-1.0.18-src.tar.xz" -C /tmp/shear-media-lgpl/src fribidi
+          cp scripts/build-media-lgpl.sh "$GITHUB_WORKSPACE/dist-lgpl-sources/"
+          cp "$GITHUB_WORKSPACE/dist-media-x64/manifest.json" "$GITHUB_WORKSPACE/dist-lgpl-sources/"
+          cp -r "$GITHUB_WORKSPACE/dist-media-x64/licenses" "$GITHUB_WORKSPACE/dist-lgpl-sources/"
+
+      - name: Upload media DLLs, headers, import libs, and notices
+        uses: actions/upload-artifact@v7
+        with:
+          name: media-lgpl-windows-x64
+          path: dist-media-x64
+          retention-days: 14
+
+      - name: Upload corresponding LGPL source tarballs
+        uses: actions/upload-artifact@v7
+        with:
+          name: media-lgpl-sources
+          path: dist-lgpl-sources
+          retention-days: 14
+
+  verify-lgpl-and-pe-imports:
+    needs: build-media-windows-x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download built LGPL DLLs
+        uses: actions/download-artifact@v8
+        with:
+          name: media-lgpl-windows-x64
+          path: .local-media
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+
+      - name: Build and run automated LGPL license and PE import verifier
+        shell: pwsh
+        run: |
+          cargo run --release -p shear-lgpl-verify -- .local-media/bin --report verify_out/verify_report.json
+
+      - name: Upload verification report
+        uses: actions/upload-artifact@v7
+        with:
+          name: lgpl-verify-report
+          path: verify_out/verify_report.json

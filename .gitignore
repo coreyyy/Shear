@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+/dist/
+**/*.rs.bk
+
+# Local LGPL media DLLs, import libraries, headers, and synthetic test clips
+# Rebuilt reproducibly by scripts/build-media-lgpl.sh or downloaded from CI artifacts
+/.local-media/
+
+# Verification and test scratch outputs
+/verify_out/
+/test-out/
+*.part
+
+__pycache__/
+*.pyc
+
+# Windows / editor noise
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

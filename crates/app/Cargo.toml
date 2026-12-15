@@ -1,0 +1,37 @@
+[package]
+name = "shear"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shear Windows 11 native GPUI video and audio cutter and transcoder"
+
+[[bin]]
+name = "shear"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+image = { version = "0.25.1", default-features = false }
+raw-window-handle = "0.6"
+smallvec = "1"
+shear-domain = { path = "../domain" }
+shear-media = { path = "../media" }
+shear-win-platform = { path = "../win-platform" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+gpui_platform = "0.3.0"
+
+[dev-dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "test-support"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Storage_FileSystem"] }
+
+[lints]
+workspace = true

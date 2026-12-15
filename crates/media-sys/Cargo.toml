@@ -1,0 +1,11 @@
+[package]
+name = "shear-media-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Thin audited FFI bindings for pinned FFmpeg 9.1 and dynamically loaded libmpv 0.42.0"
+
+[lints]
+workspace = true
