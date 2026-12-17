@@ -78,6 +78,7 @@ pub struct Theme {
     pub pin_bright: Hsla,
     pub pin_drag_bg: Hsla,
     pub snap_active: Hsla,
+    pub keyframe: Hsla,
 
     pub overview_bg: Hsla,
     pub scrollbar_thumb: Hsla,
@@ -208,6 +209,7 @@ impl Theme {
             pin_bright: rgb_hsla(0x5EEAD4),
             pin_drag_bg: rgb_hsla(0x0B2624),
             snap_active: rgb_hsla(0x38BDF8),
+            keyframe: rgb_hsla(0xA78BFA),
 
             overview_bg: rgb_hsla(0x09090B),
             scrollbar_thumb: rgb_hsla(0x74747D),

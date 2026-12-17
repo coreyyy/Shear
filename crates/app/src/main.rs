@@ -34,9 +34,9 @@ use shear_domain::{
     FrameIndex, FrameRateCap, IssueSeverity, JobGen, MediaIndex, MergeClipEntry,
     MergeCompatibility, OutputPolicy, PeakPyramid, PinSnapConfig, PinSnapKind, PlanError,
     PlaybackSpeed, PreviewAction, QualityLevel, RequestedRange, ResolutionCap, ResolvedAudioPlan,
-    RulerHit, SIZE_LIMIT_LADDER_MB, SafeCutRange, SnapTargets, SpeedAudioPolicy, StreamIndex,
-    StreamInfo, StreamKind, ThumbKey, TimelineViewport, TranscodeAudioMode, TranscodeConfig,
-    TranscodePlan, TrimmerHit, UndoStack, VideoCodecChoice, absolute_long_path,
+    RulerHit, RulerKeyframeTick, SIZE_LIMIT_LADDER_MB, SafeCutRange, SnapTargets, SpeedAudioPolicy,
+    StreamIndex, StreamInfo, StreamKind, ThumbKey, TimelineViewport, TranscodeAudioMode,
+    TranscodeConfig, TranscodePlan, TrimmerHit, UndoStack, VideoCodecChoice, absolute_long_path,
     align_range_to_lossless_boundaries, build_export_plan, chapters_to_frame_ranges,
     check_lossless_export_compatibility, check_merge_compatibility, compute_filmstrip_layout,
     compute_ruler_keyframe_ticks, effective_export_streams, export_output_paths,
@@ -5144,6 +5144,26 @@ impl ShearApp {
         .clamped()
     }
 
+    fn keyframe_snap_media(&self) -> Option<&IndexedMedia> {
+        self.media.as_deref().filter(|m| {
+            self.snap_to_keyframes
+                && self.export_mode.is_keyframe_constrained()
+                && m.has_video()
+                && m.index.keyframes().len() > 1
+        })
+    }
+
+    fn ruler_keyframe_ticks(
+        &self,
+        vis_start: f64,
+        vis_end: f64,
+        width_px: f32,
+    ) -> Vec<RulerKeyframeTick> {
+        self.keyframe_snap_media()
+            .map(|m| compute_ruler_keyframe_ticks(&m.index, vis_start, vis_end, width_px))
+            .unwrap_or_default()
+    }
+
     fn persist_prefs(&self) {
         if self.is_automated_run {
             return;
@@ -9368,11 +9388,7 @@ impl ShearApp {
             let w = f64::from(self.current_timeline_width_px().max(1.0));
             let sec_per_px = (self.viewport.visible_span() * self.duration_sec) / w;
             let pins_sec = self.pins_sec();
-            let kf_targets: Vec<(FrameIndex, f64)> = if self.snap_to_keyframes
-                && self.export_mode.is_keyframe_constrained()
-                && media.has_video()
-                && media.index.keyframes().len() > 1
-            {
+            let kf_targets: Vec<(FrameIndex, f64)> = if self.keyframe_snap_media().is_some() {
                 let edge = if trim.is_start {
                     CutEdge::Start
                 } else {
@@ -13619,7 +13635,7 @@ impl ShearApp {
                                         .active(move |s| s.bg(snap_press))
                                         .focus_visible(move |s| s.shadow(snap_focus.clone()))
                                         .tooltip(inspector_tooltip(
-                                            "Snap trim handles to lossless keyframes while dragging (hold Alt to bypass)",
+                                            "Show keyframes on the ruler and snap trim handles to them while dragging (hold Alt to bypass)",
                                             None,
                                         ))
                                         .on_key_down(cx.listener(
@@ -18261,19 +18277,8 @@ impl ShearApp {
                             )
                             .child({
                                 let (vis_start, vis_end) = self.viewport.visible_window();
-                                let keyframe_ticks = self
-                                    .media
-                                    .as_ref()
-                                    .filter(|m| m.has_video())
-                                    .map(|m| {
-                                        compute_ruler_keyframe_ticks(
-                                            &m.index,
-                                            vis_start,
-                                            vis_end,
-                                            tl_width_px,
-                                        )
-                                    })
-                                    .unwrap_or_default();
+                                let keyframe_ticks =
+                                    self.ruler_keyframe_ticks(vis_start, vis_end, tl_width_px);
                                 let ruler_data = RulerBarData {
                                     theme,
                                     viewport: self.viewport,
@@ -34732,18 +34737,41 @@ mod tests {
             }
         }
 
+        let ruler_ticks = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| a.ruler_keyframe_ticks(0.0, 1.0, 800.0))
+        };
         assert!(!app.read_with(cx, |a, _| a.snap_to_keyframes));
+        assert!(
+            ruler_ticks(cx).is_empty(),
+            "keyframe ticks stay hidden while snap is off"
+        );
         app.update(cx, |a, _| a.is_automated_run = false);
         let row_center = cx.debug_bounds("sw-snap-keyframes-row").unwrap().center();
         cx.simulate_click(row_center, Default::default());
         cx.run_until_parked();
         assert!(app.read_with(cx, |a, _| a.snap_to_keyframes));
         assert!(UserPrefs::load_from_path(&prefs_file).snap_to_keyframes);
+        let shown = ruler_ticks(cx);
+        assert_eq!(
+            shown.iter().map(|t| t.is_open_gop).collect::<Vec<_>>(),
+            [false, true, false, false, false],
+            "snap on shows every keyframe tick with its GOP kind"
+        );
+        app.update(cx, |a, _| a.export_mode = ExportMode::Transcode);
+        assert!(
+            ruler_ticks(cx).is_empty(),
+            "re-encode hides keyframe ticks because cuts are frame-exact"
+        );
+        app.update(cx, |a, _| a.export_mode = ExportMode::Lossless);
 
         cx.simulate_click(row_center, Default::default());
         cx.run_until_parked();
         assert!(!app.read_with(cx, |a, _| a.snap_to_keyframes));
         assert!(!UserPrefs::load_from_path(&prefs_file).snap_to_keyframes);
+        assert!(
+            ruler_ticks(cx).is_empty(),
+            "turning snap off hides keyframe ticks again"
+        );
         app.update(cx, |a, _| a.is_automated_run = true);
         let _ = std::fs::remove_dir_all(&prefs_dir);
 

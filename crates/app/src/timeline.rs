@@ -167,7 +167,7 @@ impl TimelinePalette {
             border_faint: theme.border_faint,
             ruler_major: theme.ink(0.53),
             ruler_minor: theme.track,
-            ruler_keyframe_idr: theme.text_faint,
+            ruler_keyframe_idr: theme.keyframe,
             ruler_keyframe_open_gop: theme.warning,
             waveform_peak_active: theme.bg.blend(theme.ink(0.49)),
             waveform_peak_idle: theme.bg.blend(theme.ink(0.40)),
