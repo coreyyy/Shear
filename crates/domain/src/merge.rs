@@ -496,11 +496,13 @@ pub fn check_merge_compatibility(
     }
 }
 
-/// Builds a non-colliding `<parent>/<stem>-merged.<ext>` output path anchored to the first clip.
+/// Builds a non-colliding `<dir>/<stem>-merged.<ext>` output path named for the first clip. `dir` is
+/// `output_dir`, or else the first clip's folder.
 #[must_use]
 pub fn suggested_merge_output_path(
     entries: &[MergeClipEntry],
     container: ContainerFormat,
+    output_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let first = &entries.first()?.path;
     if first.as_os_str().is_empty() {
@@ -511,7 +513,7 @@ pub fn suggested_merge_output_path(
         Some(stem) if !stem.is_empty() => stem.to_os_string(),
         _ => OsString::from("output"),
     };
-    let parent = first.parent().filter(|p| !p.as_os_str().is_empty());
+    let parent = output_dir.or_else(|| first.parent().filter(|p| !p.as_os_str().is_empty()));
     let ext = container.ext();
 
     let make_candidate = |suffix_num: Option<usize>| -> PathBuf {
@@ -1528,12 +1530,15 @@ mod tests {
 
     #[test]
     fn suggested_merge_output_path_avoids_input_collisions_and_preserves_dots() {
-        assert_eq!(suggested_merge_output_path(&[], ContainerFormat::Mp4), None);
+        assert_eq!(
+            suggested_merge_output_path(&[], ContainerFormat::Mp4, None,),
+            None
+        );
 
         let a = video_clip("C:/clips/2026.12.11.take.1.mp4");
         let b = video_clip("C:/clips/2026.12.11.take.2.mp4");
         assert_eq!(
-            suggested_merge_output_path(&[a, b], ContainerFormat::Mkv),
+            suggested_merge_output_path(&[a, b], ContainerFormat::Mkv, None,),
             Some(PathBuf::from("C:/clips/2026.12.11.take.1-merged.mkv"))
         );
 
@@ -1541,17 +1546,27 @@ mod tests {
         let c2 = video_clip("C:/clips/clip-merged.mp4");
         let c3 = video_clip("C:/clips/clip-merged-2.mp4");
         assert_eq!(
-            suggested_merge_output_path(&[c1.clone(), c2.clone()], ContainerFormat::Mp4),
+            suggested_merge_output_path(&[c1.clone(), c2.clone()], ContainerFormat::Mp4, None,),
             Some(PathBuf::from("C:/clips/clip-merged-2.mp4"))
         );
         assert_eq!(
-            suggested_merge_output_path(&[c1, c2, c3], ContainerFormat::Mp4),
+            suggested_merge_output_path(&[c1, c2, c3], ContainerFormat::Mp4, None,),
             Some(PathBuf::from("C:/clips/clip-merged-3.mp4"))
+        );
+
+        let elsewhere = video_clip("D:/renders/clip-merged.mp4");
+        assert_eq!(
+            suggested_merge_output_path(
+                &[video_clip("C:/clips/clip.mp4"), elsewhere],
+                ContainerFormat::Mp4,
+                Some(Path::new("D:/renders")),
+            ),
+            Some(PathBuf::from("D:/renders/clip-merged-2.mp4"))
         );
 
         let rel = video_clip("solo.mp4");
         assert_eq!(
-            suggested_merge_output_path(&[rel], ContainerFormat::Mp4),
+            suggested_merge_output_path(&[rel], ContainerFormat::Mp4, None,),
             Some(PathBuf::from("solo-merged.mp4"))
         );
     }

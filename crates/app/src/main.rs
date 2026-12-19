@@ -79,7 +79,7 @@ use shear_win_platform::ipc::{DEFAULT_IPC_PIPE_NAME, IpcServer, try_send_to_runn
 use shear_win_platform::taskbar::TaskbarProgress;
 
 use crate::icons::{Glyph, icon, icon_tinted};
-use crate::prefs::{UserPrefs, default_prefs_path};
+use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
 use crate::state::{
     EditSnapshot, SegmentSpec, SizeLimitEditor, ThumbLruCache, TimecodeEditor,
     nearest_boundary_index,
@@ -1566,6 +1566,7 @@ fn resolve_planned_output_path_for_mode(
     replace_existing_armed: bool,
     is_multi_file: bool,
     planned_export_path: Option<&Path>,
+    output_dir: Option<&Path>,
 ) -> (Option<PathBuf>, bool) {
     let Some(src) = source_path else {
         return (None, false);
@@ -1601,6 +1602,10 @@ fn resolve_planned_output_path_for_mode(
         export_speed,
         export_container,
     );
+    let suggested = match (output_dir, suggested.file_name()) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => suggested,
+    };
     (Some(suggested), false)
 }
 
@@ -3891,6 +3896,8 @@ struct MergeQueueState {
     saved_order: Vec<u64>,
     /// Choosing the suggested output opens every clip to compare files, too slow for every frame.
     suggested_output: RefCell<Option<SuggestedMergeOutput>>,
+    /// Folder the suggested output goes in, fixed when the queue opens. `None` is the first clip's.
+    output_dir: Option<PathBuf>,
 }
 
 /// A suggested merge output and the clips and container it was chosen for.
@@ -3918,6 +3925,7 @@ impl MergeQueueState {
             redo: Vec::new(),
             saved_order: Vec::new(),
             suggested_output: RefCell::new(None),
+            output_dir: None,
         }
     }
 
@@ -4131,7 +4139,8 @@ impl MergeQueueState {
         match &*suggested {
             Some(memo) if memo.paths == paths && memo.container == container => memo.output.clone(),
             _ => {
-                let output = suggested_merge_output_path(&entries, container);
+                let output =
+                    suggested_merge_output_path(&entries, container, self.output_dir.as_deref());
                 *suggested = Some(SuggestedMergeOutput {
                     paths,
                     container,
@@ -4278,6 +4287,8 @@ struct ShearApp {
     export_container: ContainerFormat,
     user_chose_container: bool,
     planned_export_path: Option<PathBuf>,
+    /// Folder of the last finished export. Suggested outputs go here instead of beside the source.
+    last_export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
     strip_metadata: bool,
     replace_existing: bool,
@@ -4529,6 +4540,7 @@ impl ShearApp {
             waveform_cache_bars: Arc::new(Vec::new()),
             inspector_open: prefs.inspector_open,
             snap_to_keyframes: prefs.snap_to_keyframes,
+            last_export_dir: prefs.last_export_dir.filter(|dir| dir.is_dir()),
             inspector: InspectorState::new(InspectorTab::Segments),
             export_mode: ExportMode::Lossless,
             transcode_config: TranscodeConfig::default(),
@@ -5140,6 +5152,7 @@ impl ShearApp {
             window_height: self.saved_window_size.1,
             inspector_open: self.inspector_open,
             snap_to_keyframes: self.snap_to_keyframes,
+            last_export_dir: self.last_export_dir.clone(),
         }
         .clamped()
     }
@@ -5169,6 +5182,20 @@ impl ShearApp {
             return;
         }
         let _ = self.current_prefs().save_to_path(&self.prefs_path);
+    }
+
+    fn record_export_dir(&mut self, outputs: &[PathBuf]) {
+        let Some(dir) = outputs
+            .first()
+            .and_then(|out| out.parent())
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return;
+        };
+        if self.last_export_dir.as_deref() != Some(dir) {
+            self.last_export_dir = Some(dir.to_path_buf());
+            self.persist_prefs();
+        }
     }
 
     fn record_recent_file(&mut self, path: PathBuf) {
@@ -5803,6 +5830,7 @@ impl ShearApp {
                     self.set_persistent_status("Export destination changed during export", true);
                     return;
                 }
+                self.record_export_dir(&outputs);
                 if !current {
                     self.set_transient_status(format!("Saved {}", job.destination_label));
                     return;
@@ -7810,6 +7838,7 @@ impl ShearApp {
             armed,
             self.is_multi_file_export(),
             self.planned_export_path.as_deref(),
+            self.last_export_dir.as_deref(),
         )
     }
 
@@ -8573,7 +8602,9 @@ impl ShearApp {
         }
         if self.merge_queue.is_none() {
             self.merge_gen = self.merge_gen.next();
-            self.merge_queue = Some(MergeQueueState::new(self.merge_gen));
+            let mut queue = MergeQueueState::new(self.merge_gen);
+            queue.output_dir.clone_from(&self.last_export_dir);
+            self.merge_queue = Some(queue);
             self.last_exported = None;
         }
         self.inspector.close_export_controls();
@@ -20494,27 +20525,6 @@ fn default_recent_files_path() -> PathBuf {
     recent_files_path_from(local_appdata.as_deref(), &std::env::temp_dir())
 }
 
-fn push_json_escaped_string(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 fn serialize_recent_files_json(paths: &[PathBuf]) -> String {
     let items: Vec<&PathBuf> = paths
         .iter()
@@ -22691,6 +22701,7 @@ mod tests {
             false,
             false,
             None,
+            None,
         );
         assert_eq!(path, Some(PathBuf::from("C:/clips/take01-cut.mp4")));
         assert!(!is_custom);
@@ -22706,6 +22717,7 @@ mod tests {
             false,
             false,
             Some(custom),
+            None,
         );
         assert_eq!(path, Some(custom.to_path_buf()));
         assert!(is_custom);
@@ -22721,6 +22733,7 @@ mod tests {
             true,
             false,
             Some(custom),
+            None,
         );
         assert_eq!(path, Some(src.to_path_buf()));
         assert!(!is_custom);
@@ -22736,6 +22749,7 @@ mod tests {
             false,
             true,
             Some(custom),
+            None,
         );
         assert_eq!(path, Some(PathBuf::from("D:/renders/final_cut.mov")));
         assert!(is_custom);
@@ -22752,6 +22766,7 @@ mod tests {
                 false,
                 false,
                 Some(custom),
+                None,
             ),
             (None, false)
         );
@@ -22783,6 +22798,7 @@ mod tests {
             replace,
             false,
             planned.as_deref(),
+            None,
         );
         assert_eq!(resolved, Some(custom.to_path_buf()));
         assert!(is_custom);
@@ -22806,6 +22822,7 @@ mod tests {
             replace,
             false,
             planned.as_deref(),
+            None,
         );
         assert_eq!(resolved, Some(PathBuf::from("D:/renders/final_cut.mov")));
         assert!(is_custom);
@@ -22829,6 +22846,7 @@ mod tests {
             replace,
             true,
             planned.as_deref(),
+            None,
         );
         assert_eq!(
             resolved_multi,
@@ -23743,6 +23761,7 @@ mod tests {
                 false,
                 false,
                 None,
+                None,
             ),
             (
                 Some(PathBuf::from("C:/clips/2026.12.11.take.1-cut.mp4")),
@@ -23760,6 +23779,7 @@ mod tests {
                 ExportSpeed::Quad,
                 true,
                 false,
+                None,
                 None,
             ),
             (
@@ -23779,6 +23799,7 @@ mod tests {
                 true,
                 false,
                 None,
+                None,
             ),
             (
                 Some(PathBuf::from("C:/clips/2026.12.11.take.1-20mb.mp4")),
@@ -23797,6 +23818,7 @@ mod tests {
                 false,
                 false,
                 None,
+                None,
             ),
             (
                 Some(PathBuf::from("C:/clips/2026.12.11.take.1-50mb-av1-2x.mp4")),
@@ -23814,6 +23836,7 @@ mod tests {
                 ExportSpeed::Normal,
                 false,
                 false,
+                None,
                 None,
             ),
             (
@@ -25483,6 +25506,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn suggested_outputs_follow_the_folder_of_the_last_finished_export(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        let renders = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let next_clip = elsewhere.path().join("next.mp4");
+        std::fs::write(&next_clip, b"").unwrap();
+        app.update(cx, |app, _| {
+            assert_eq!(app.planned_output_path(), Some("clip-cut.mp4".into()));
+
+            let (tx, cancel) = simulate_export(app, false);
+            assert!(claim_commit(&tx, &cancel, false).is_ok());
+            tx.send(export_done(renders.path().join("copy.mp4"), false))
+                .unwrap();
+            app.poll_actors();
+            assert_eq!(
+                app.planned_output_path(),
+                Some(renders.path().join("clip-cut.mp4"))
+            );
+
+            app.open_media(next_clip.clone());
+            assert_eq!(
+                app.planned_output_path(),
+                Some(renders.path().join("next-cut.mp4"))
+            );
+        });
+    }
+
+    #[gpui::test]
     fn background_export_reports_failure_without_reloading_the_new_document(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -27039,6 +27092,7 @@ mod tests {
                         false,
                         false,
                         Some(dest),
+                        None,
                     );
                     assert!(!is_custom, "{kind} {mode:?}");
                     assert!(!paths_collide(&planned.unwrap(), src), "{kind} {mode:?}");

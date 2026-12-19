@@ -18,6 +18,7 @@ pub struct UserPrefs {
     pub window_height: f32,
     pub inspector_open: bool,
     pub snap_to_keyframes: bool,
+    pub last_export_dir: Option<PathBuf>,
 }
 
 impl Default for UserPrefs {
@@ -29,6 +30,7 @@ impl Default for UserPrefs {
             window_height: DEFAULT_WINDOW_HEIGHT,
             inspector_open: true,
             snap_to_keyframes: false,
+            last_export_dir: None,
         }
     }
 }
@@ -59,21 +61,30 @@ impl UserPrefs {
             window_height,
             inspector_open: self.inspector_open,
             snap_to_keyframes: self.snap_to_keyframes,
+            last_export_dir: self
+                .last_export_dir
+                .filter(|dir| !dir.as_os_str().is_empty()),
         }
     }
 
     #[must_use]
     pub fn to_json(&self) -> String {
         let p = self.clone().clamped();
-        format!(
-            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {}\n}}\n",
+        let mut out = format!(
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {}",
             p.volume,
             p.muted,
             p.window_width,
             p.window_height,
             p.inspector_open,
             p.snap_to_keyframes
-        )
+        );
+        if let Some(dir) = &p.last_export_dir {
+            out.push_str(",\n  \"last_export_dir\": ");
+            push_json_escaped_string(&mut out, &dir.to_string_lossy());
+        }
+        out.push_str("\n}\n");
+        out
     }
 
     pub fn from_json(raw: &str) -> Result<Self, &'static str> {
@@ -106,6 +117,7 @@ impl UserPrefs {
                 "window_height" => prefs.window_height = parser.parse_f64()? as f32,
                 "inspector_open" => prefs.inspector_open = parser.parse_bool()?,
                 "snap_to_keyframes" => prefs.snap_to_keyframes = parser.parse_bool()?,
+                "last_export_dir" => prefs.last_export_dir = Some(parser.parse_string()?.into()),
                 _ => parser.skip_value(0)?,
             }
 
@@ -167,6 +179,27 @@ pub fn prefs_path_from(local_appdata: Option<&OsStr>, fallback: &Path) -> PathBu
 pub fn default_prefs_path() -> PathBuf {
     let local_appdata = std::env::var_os("LOCALAPPDATA");
     prefs_path_from(local_appdata.as_deref(), &std::env::temp_dir())
+}
+
+pub fn push_json_escaped_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 const MAX_SKIP_DEPTH: usize = 16;
@@ -421,10 +454,17 @@ mod tests {
             window_height: 920.0,
             inspector_open: false,
             snap_to_keyframes: true,
+            last_export_dir: None,
         };
         let encoded = custom.to_json();
         let decoded = UserPrefs::from_json(&encoded).expect("valid prefs JSON");
         assert_eq!(decoded, custom);
+
+        let with_dir = UserPrefs {
+            last_export_dir: Some(PathBuf::from(r#"D:\Renders\"quoted"\clips"#)),
+            ..custom
+        };
+        assert_eq!(UserPrefs::from_json(&with_dir.to_json()).unwrap(), with_dir);
 
         let def = UserPrefs::default();
         assert!(!def.snap_to_keyframes);
@@ -458,6 +498,7 @@ mod tests {
             window_height: f32::NEG_INFINITY,
             inspector_open: false,
             snap_to_keyframes: true,
+            last_export_dir: None,
         }
         .clamped();
         assert_eq!(non_finite.volume, DEFAULT_VOLUME);
@@ -486,6 +527,7 @@ mod tests {
                 window_height: DEFAULT_WINDOW_HEIGHT,
                 inspector_open: false,
                 snap_to_keyframes: false,
+                last_export_dir: None,
             }
         );
         assert_eq!(UserPrefs::from_json("{}").unwrap(), UserPrefs::default());
@@ -529,6 +571,7 @@ mod tests {
             window_height: 900.0,
             inspector_open: true,
             snap_to_keyframes: true,
+            last_export_dir: None,
         };
         first.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), first);
@@ -540,6 +583,7 @@ mod tests {
             window_height: 700.0,
             inspector_open: false,
             snap_to_keyframes: false,
+            last_export_dir: None,
         };
         second.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), second);
