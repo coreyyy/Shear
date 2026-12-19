@@ -13,14 +13,17 @@ mod win_impl {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_WRITE};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HWND};
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
         ReadFile, WriteFile,
     };
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+        PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     use windows::core::PCWSTR;
 
@@ -154,6 +157,17 @@ mod win_impl {
             return false;
         };
 
+        // Explorer let this short-lived launch take the foreground; hand that right to the
+        // running instance before it raises its window for these paths.
+        let mut server_pid = 0u32;
+        // SAFETY: `handle` is the connected client end of the pipe; `server_pid` outlives the call.
+        if unsafe { GetNamedPipeServerProcessId(handle, &raw mut server_pid) }.is_ok()
+            && server_pid != 0
+        {
+            // SAFETY: Only grants a foreground right; no pointers are passed.
+            let _ = unsafe { AllowSetForegroundWindow(server_pid) };
+        }
+
         let mut body = String::new();
         for p in paths {
             body.push_str(&p.to_string_lossy());
@@ -170,10 +184,26 @@ mod win_impl {
         }
         true
     }
+
+    /// Shows the window the user just opened files into: restored if minimized, then in front.
+    pub fn bring_to_front(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = HWND(hwnd as *mut _);
+        // SAFETY: `hwnd` is this process's live top-level window; both calls fail harmlessly
+        // if it was destroyed meanwhile.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 #[cfg(windows)]
-pub use win_impl::{IpcServer, try_send_to_running_instance};
+pub use win_impl::{IpcServer, bring_to_front, try_send_to_running_instance};
 
 #[cfg(not(windows))]
 pub struct IpcServer;
@@ -190,6 +220,8 @@ impl IpcServer {
 pub fn try_send_to_running_instance(_: &str, _: &[PathBuf]) -> bool {
     false
 }
+#[cfg(not(windows))]
+pub fn bring_to_front(_: isize) {}
 
 #[cfg(test)]
 mod tests {

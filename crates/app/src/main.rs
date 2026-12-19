@@ -78,7 +78,9 @@ use shear_win_platform::dialogs::{
     format_leave_merge_prompt, open_media_dialog, open_media_files_dialog, reveal_in_explorer,
     save_png_dialog, show_error_dialog,
 };
-use shear_win_platform::ipc::{DEFAULT_IPC_PIPE_NAME, IpcServer, try_send_to_running_instance};
+use shear_win_platform::ipc::{
+    DEFAULT_IPC_PIPE_NAME, IpcServer, bring_to_front, try_send_to_running_instance,
+};
 use shear_win_platform::taskbar::TaskbarProgress;
 
 use crate::icons::{Glyph, icon, icon_tinted};
@@ -4620,6 +4622,9 @@ impl ShearApp {
         let (ipc_server, ipc_rx) = if !is_automated_run {
             let (tx, rx) = mpsc::channel();
             let srv = IpcServer::start(DEFAULT_IPC_PIPE_NAME, move |paths| {
+                // Raise now, while the sender's foreground grant is fresh, so a file opened
+                // from Explorer shows up even if the open waits behind a prompt.
+                bring_to_front(parent_hwnd);
                 let _ = tx.send(paths);
             });
             (Some(srv), Some(rx))
