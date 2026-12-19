@@ -2,6 +2,7 @@
 
 mod diagnostics;
 mod icons;
+mod player_bar;
 mod prefs;
 mod state;
 mod theme;
@@ -60,7 +61,9 @@ use shear_media::thumb_worker::{ThumbFrame, ThumbWorker};
 use shear_media::verify::verify_staged_file;
 use shear_media::waveform_worker::{WaveformChunk, WaveformWorker};
 use shear_win_platform::PlatformError;
-use shear_win_platform::child_hwnd::{ChildVideoHost, toggle_window_maximized};
+use shear_win_platform::child_hwnd::{
+    ChildVideoHost, FullScreenInput, cursor_over_bottom_strip, pass_mouse_through_above,
+};
 use shear_win_platform::clipboard::copy_files_to_clipboard;
 use shear_win_platform::commit::{
     StageHandle, default_journal_path, ensure_dir_exists, file_len_extended, path_exists_extended,
@@ -79,6 +82,7 @@ use shear_win_platform::ipc::{DEFAULT_IPC_PIPE_NAME, IpcServer, try_send_to_runn
 use shear_win_platform::taskbar::TaskbarProgress;
 
 use crate::icons::{Glyph, icon, icon_tinted};
+use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
 use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
 use crate::state::{
     EditSnapshot, SegmentSpec, SizeLimitEditor, ThumbLruCache, TimecodeEditor,
@@ -87,9 +91,9 @@ use crate::state::{
 use crate::theme::Theme;
 use crate::timeline::{
     EXACT_BOUNDARY_EPS_SEC, LiveHudTone, NOTICEABLE_PREROLL_SEC, OVERVIEW_SCROLLBAR_HEIGHT,
-    OverviewScrollbarData, RulerBarData, ScrollbarPart, TimelinePalette, TimelineRenderData,
-    compute_overview_track_geometry, format_shift_delta, render_overview_scrollbar_canvas,
-    render_ruler_bar, render_timeline_lane,
+    OverviewScrollbarData, RulerBarData, ScrollbarPart, SeekTrackData, TimelinePalette,
+    TimelineRenderData, compute_overview_track_geometry, format_shift_delta,
+    render_overview_scrollbar_canvas, render_ruler_bar, render_timeline_lane,
 };
 use crate::ui_kit::{
     ButtonStyle, SCROLLBAR_TRACK_INSET, SHEET_COL_GAP, SHEET_LABEL_WIDTH, SegChoice,
@@ -353,6 +357,7 @@ enum EscapeAction {
     RestoreViewport(TimelineViewport),
     RestoreVolume(f64, bool),
     CancelPointer,
+    ExitFullScreen,
     ClosedExportRow,
     AbortExport,
     Dismiss,
@@ -362,6 +367,7 @@ fn escape_action(
     key: &gpui::Keystroke,
     drag: &mut Option<TimelineDrag>,
     has_pointer: bool,
+    is_full_screen: bool,
     editing_or_modal: bool,
     export_row_visible: bool,
     can_abort_export: bool,
@@ -387,9 +393,187 @@ fn escape_action(
         }) => EscapeAction::RestoreVolume(pre_volume, pre_muted),
         None if has_pointer => EscapeAction::CancelPointer,
         None if editing_or_modal => return None,
+        None if is_full_screen => EscapeAction::ExitFullScreen,
         None if can_abort_export => EscapeAction::AbortExport,
         None if export_row_visible => EscapeAction::ClosedExportRow,
         None => EscapeAction::Dismiss,
+    })
+}
+
+/// Mouse idle time after which the full screen player bar hides.
+const PLAYER_BAR_IDLE: Duration = Duration::from_secs(2);
+
+/// The video shown full screen in its own popup, with the GPUI player bar over its bottom edge.
+struct FullScreenPlayer {
+    /// `None` while GPUI is still opening the bar window.
+    bar: Option<gpui::WindowHandle<PlayerBar>>,
+    /// The bar's native window, hidden for real when idle so it neither shows nor takes clicks.
+    bar_hwnd: isize,
+    last_activity: Instant,
+    bar_visible: bool,
+    /// Why the video could not go back to the stage, shown in the bar until it can.
+    restore_error: Option<String>,
+    /// Whether the bar has been told about `restore_error`, which is set without a `cx`.
+    restore_error_shown: bool,
+    /// The pointer is over the bar, which keeps it up during playback.
+    bar_hovered: bool,
+    /// The pointer over the seek bar, in the bar window, for the hover preview.
+    seek_hover: Option<SeekHover>,
+    /// When the bar last saw the pointer. A popup move queued before this cannot clear it.
+    bar_hover_at: Option<Instant>,
+    /// The precise hover thumbnail last asked of the thumbnail worker, and when.
+    preview_request: Option<(ThumbKey, Instant)>,
+    /// False when the preview band could not be made click-through, so it is not drawn.
+    preview_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SeekHover {
+    x: f32,
+    sec: f64,
+}
+
+/// How long a hover thumbnail request may go unanswered before it is asked for again. The worker
+/// keeps only the newest batch, so a request can be dropped.
+const PREVIEW_REQUEST_RETRY: Duration = Duration::from_millis(400);
+
+/// The finest filmstrip LOD, used to key hover preview thumbnails close to the pointer's time.
+const PREVIEW_THUMB_LOD: u8 = 6;
+
+/// The native operations full screen needs. `ChildVideoHost` is the real one.
+trait VideoSurface {
+    fn enter_full_screen(&self) -> Result<(), PlatformError>;
+    fn exit_full_screen(&self) -> Result<(), PlatformError>;
+    fn drain_full_screen_input(&self) -> Vec<FullScreenInput>;
+    fn own_overlay(&self, overlay_hwnd: isize);
+    fn show_overlay(&self, overlay_hwnd: isize, visible: bool);
+}
+
+impl VideoSurface for ChildVideoHost {
+    fn enter_full_screen(&self) -> Result<(), PlatformError> {
+        ChildVideoHost::enter_full_screen(self)
+    }
+    fn exit_full_screen(&self) -> Result<(), PlatformError> {
+        ChildVideoHost::exit_full_screen(self)
+    }
+    fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
+        ChildVideoHost::drain_full_screen_input(self)
+    }
+    fn own_overlay(&self, overlay_hwnd: isize) {
+        ChildVideoHost::own_overlay(self, overlay_hwnd);
+    }
+    fn show_overlay(&self, overlay_hwnd: isize, visible: bool) {
+        ChildVideoHost::show_overlay(self, overlay_hwnd, visible);
+    }
+}
+
+/// Stands in for the native host in tests, which have no Win32 window to reparent into.
+#[cfg(test)]
+#[derive(Default)]
+struct TestVideoSurface {
+    in_popup: Cell<bool>,
+    fail_restore: Cell<bool>,
+}
+
+#[cfg(test)]
+impl VideoSurface for TestVideoSurface {
+    fn enter_full_screen(&self) -> Result<(), PlatformError> {
+        self.in_popup.set(true);
+        Ok(())
+    }
+    fn exit_full_screen(&self) -> Result<(), PlatformError> {
+        if self.fail_restore.get() {
+            return Err(PlatformError::Win32(
+                "SetParent(app window) failed".to_owned(),
+            ));
+        }
+        self.in_popup.set(false);
+        Ok(())
+    }
+    fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
+        Vec::new()
+    }
+    fn own_overlay(&self, _: isize) {}
+    fn show_overlay(&self, _: isize, _: bool) {}
+}
+
+/// What a key does while the video is full screen, in whichever window has focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayerKey {
+    Exit,
+    TogglePlay,
+    StepBack,
+    StepForward,
+    JumpBack,
+    JumpForward,
+    PreviousStop,
+    NextStop,
+    ShuttleReverse,
+    ShuttleStop,
+    ShuttleForward,
+    ToggleLoop,
+    PreviewExport,
+    Slower,
+    Faster,
+    VolumeUp,
+    VolumeDown,
+}
+
+/// The full screen whitelist: the app window's playback shortcuts, with the same keys they
+/// have in `handle_key_down`. Every other key, edit keys included, does nothing in full screen.
+fn player_key(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<PlayerKey> {
+    if let Some(step) = playback_speed_key_step(ctrl, shift, alt, key) {
+        return Some(match step {
+            PlaybackSpeedKeyStep::Slower => PlayerKey::Slower,
+            PlaybackSpeedKeyStep::Faster => PlayerKey::Faster,
+        });
+    }
+    Some(match (ctrl, shift, alt, key) {
+        (false, false, false, "escape" | "f" | "f11") => PlayerKey::Exit,
+        (false, false, false, "space") => PlayerKey::TogglePlay,
+        (false, false, false, "left" | ",") => PlayerKey::StepBack,
+        (false, false, false, "right" | ".") => PlayerKey::StepForward,
+        (false, false, true, "left") => PlayerKey::JumpBack,
+        (false, false, true, "right") => PlayerKey::JumpForward,
+        (false, true, false, "left") => PlayerKey::PreviousStop,
+        (false, true, false, "right") => PlayerKey::NextStop,
+        (false, false, false, "j") => PlayerKey::ShuttleReverse,
+        (false, false, false, "k") => PlayerKey::ShuttleStop,
+        (false, false, false, "l") => PlayerKey::ShuttleForward,
+        (false, false, false, "\\") => PlayerKey::ToggleLoop,
+        (false, false, false, "p") => PlayerKey::PreviewExport,
+        (false, true, false, "up") => PlayerKey::VolumeUp,
+        (false, true, false, "down") => PlayerKey::VolumeDown,
+        _ => return None,
+    })
+}
+
+/// The bar may be the window whose handler is running, so close it once that returns.
+fn close_player_bar(bar: gpui::WindowHandle<PlayerBar>, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = bar.update(cx, |_, window, _| window.remove_window());
+    });
+}
+
+/// GPUI key names for the virtual keys the native full screen popup reports.
+fn virtual_key_name(vk: u16) -> Option<&'static str> {
+    Some(match vk {
+        0x1B => "escape",
+        0x20 => "space",
+        0x25 => "left",
+        0x26 => "up",
+        0x27 => "right",
+        0x28 => "down",
+        0x46 => "f",
+        0x4A => "j",
+        0x4B => "k",
+        0x4C => "l",
+        0x50 => "p",
+        0x7A => "f11",
+        0xBC => ",",
+        0xBE => ".",
+        0xDC => "\\",
+        _ => return None,
     })
 }
 
@@ -449,7 +633,7 @@ const MENU_RESET_TRIM: u32 = 10;
 const MENU_REMOVE_CLIP: u32 = 11;
 const MENU_VIDEO_TOGGLE_PLAY: u32 = 12;
 const MENU_ZOOM_TIMELINE_FIT: u32 = 13;
-const MENU_TOGGLE_MAXIMIZE: u32 = 14;
+const MENU_TOGGLE_FULL_SCREEN: u32 = 14;
 const MENU_SAVE_SNAPSHOT: u32 = 15;
 const MENU_PREV_MEDIA: u32 = 16;
 const MENU_NEXT_MEDIA: u32 = 17;
@@ -2361,14 +2545,30 @@ const TRANSIENT_STATUS_TTL: Duration = Duration::from_secs(4);
 const TC_INPUT_PAD_X: f32 = 6.0;
 const TC_INPUT_BORDER_X: f32 = 1.0;
 const TC_INPUT_INSET_X: f32 = TC_INPUT_PAD_X + TC_INPUT_BORDER_X;
-const DECK_COMPACT_BREAKPOINT_W: f32 = 1068.0;
+/// Below this width the deck tightens its gaps and the speed control drops its gauge icon, so
+/// the full screen button fits in the center cluster without crowding the sides.
+const DECK_COMPACT_BREAKPOINT_W: f32 = 1088.0;
 const DECK_TC_SLOT_W: f32 = 118.0;
 const DECK_SPEED_W: f32 = 60.0;
+/// The compact speed control: the label only, without the gauge icon.
+const DECK_SPEED_W_COMPACT: f32 = 44.0;
+/// The full screen button after the speed control, with the cluster's 2px gap.
+const DECK_FULL_SCREEN_SLOT_W: f32 = 2.0 + Theme::BUTTON_HEIGHT;
 const DECK_DIVIDER_W: f32 = 5.0;
 const DECK_TRANSPORT_W: f32 =
     (6.0 * Theme::BUTTON_HEIGHT) + 40.0 + (2.0 * DECK_DIVIDER_W) + (8.0 * 2.0);
 const DECK_SPEED_SEP_W: f32 = 2.0 + DECK_DIVIDER_W + 2.0;
-const DECK_CENTER_W: f32 = DECK_TRANSPORT_W + DECK_SPEED_SEP_W + DECK_SPEED_W;
+const fn deck_speed_w(compact: bool) -> f32 {
+    if compact {
+        DECK_SPEED_W_COMPACT
+    } else {
+        DECK_SPEED_W
+    }
+}
+
+const fn deck_center_w(compact: bool) -> f32 {
+    DECK_TRANSPORT_W + DECK_SPEED_SEP_W + deck_speed_w(compact) + DECK_FULL_SCREEN_SLOT_W
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ExportCompletion {
@@ -3123,13 +3323,21 @@ fn build_context_menu_items(
     }
 }
 
+/// What the video menu's full screen command does for the media on stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullScreenItem {
+    Enter,
+    Exit,
+    Unavailable,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_video_context_menu_items(
     is_paused: bool,
     is_previewing_export: bool,
     has_segments: bool,
     trimmed_or_multi: bool,
-    is_maximized: bool,
+    full_screen: FullScreenItem,
     can_snapshot: bool,
     can_rotate: bool,
     in_merge: bool,
@@ -3141,7 +3349,6 @@ fn build_video_context_menu_items(
     } else {
         "Preview export"
     };
-    let window_label = if is_maximized { "Restore" } else { "Maximize" };
     let mut items = vec![
         menu_cmd(MENU_VIDEO_TOGGLE_PLAY, play_label, Some("Space"), true),
         menu_cmd(
@@ -3193,7 +3400,18 @@ fn build_video_context_menu_items(
         Some("0"),
         true,
     ));
-    items.push(menu_cmd(MENU_TOGGLE_MAXIMIZE, window_label, None, true));
+    items.push(match full_screen {
+        FullScreenItem::Enter => menu_cmd(MENU_TOGGLE_FULL_SCREEN, "Full screen", Some("F"), true),
+        FullScreenItem::Exit => menu_cmd(
+            MENU_TOGGLE_FULL_SCREEN,
+            "Exit full screen",
+            Some("Esc"),
+            true,
+        ),
+        FullScreenItem::Unavailable => {
+            menu_cmd(MENU_TOGGLE_FULL_SCREEN, "Full screen", Some("F"), false)
+        }
+    });
     items
 }
 
@@ -4225,6 +4443,17 @@ struct ShearApp {
     duration_sec: f64,
     is_paused: bool,
     stage_click_prev_playing: Option<bool>,
+    full_screen: Option<FullScreenPlayer>,
+    /// A bar whose full screen ended where no `cx` was at hand; the next poll closes it.
+    closing_player_bar: Option<gpui::WindowHandle<PlayerBar>>,
+    #[cfg(test)]
+    test_video_surface: Option<TestVideoSurface>,
+    /// Play/pause requests sent toward the player; tests have no mpv to observe instead.
+    #[cfg(test)]
+    play_toggle_requests: usize,
+    /// Hover thumbnails asked of the thumbnail worker; tests have no decoder to observe.
+    #[cfg(test)]
+    preview_thumb_requests: usize,
     playback_speed: PlaybackSpeed,
     shuttle_rate: f64,
     drag_mode: Option<TimelineDrag>,
@@ -4493,6 +4722,14 @@ impl ShearApp {
             duration_sec: 0.0,
             is_paused: true,
             stage_click_prev_playing: None,
+            full_screen: None,
+            closing_player_bar: None,
+            #[cfg(test)]
+            test_video_surface: None,
+            #[cfg(test)]
+            play_toggle_requests: 0,
+            #[cfg(test)]
+            preview_thumb_requests: 0,
             playback_speed: PlaybackSpeed::Normal,
             shuttle_rate: 1.0,
             drag_mode: None,
@@ -4591,6 +4828,7 @@ impl ShearApp {
             loop {
                 let sleep_ms = this
                     .update(cx, |view, cx| {
+                        view.poll_full_screen(cx);
                         let changed = view.poll_actors() | view.drain_ipc_open(cx);
                         if changed {
                             cx.notify();
@@ -4610,6 +4848,7 @@ impl ShearApp {
 
     fn needs_fast_poll(&self) -> bool {
         !self.is_paused
+            || self.full_screen.is_some()
             || self.preview_mode.is_some()
             || self.live_trim.is_some()
             || matches!(
@@ -4633,6 +4872,528 @@ impl ShearApp {
 
     fn loaded_media_has_video(&self) -> bool {
         self.media.as_ref().is_some_and(|m| m.has_video())
+    }
+
+    /// Whether the stage shows the native video HWND rather than the audio card or dropzone.
+    fn shows_video_host(&self) -> bool {
+        self.current_path.is_some()
+            && (self.loaded_media_has_video()
+                || (self.media.is_none() && !self.export_container.is_audio_only()))
+    }
+
+    /// Full screen shows only the video, so it opens over a video and always closes.
+    fn toggle_full_screen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.full_screen.is_some() {
+            self.exit_full_screen(cx);
+        } else {
+            self.enter_full_screen(window, cx);
+        }
+    }
+
+    /// The native side of full screen: the video host, or the stand-in tests install.
+    fn video_surface(&self) -> Option<&dyn VideoSurface> {
+        #[cfg(test)]
+        if let Some(surface) = &self.test_video_surface {
+            return Some(surface);
+        }
+        self.video_host
+            .as_ref()
+            .map(|host| host as &dyn VideoSurface)
+    }
+
+    /// Moves the video into a popup on the app window's monitor and opens the player bar over
+    /// its bottom edge. The app window keeps its size and layout.
+    fn enter_full_screen(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.full_screen.is_some() || !self.shows_video_host() {
+            return;
+        }
+        // Without a video host (no native window, or it failed) or a running player there is
+        // no video to move.
+        let entered = match self.video_surface() {
+            None => Err("the video player is not available".to_owned()),
+            Some(_) if self.video_host.is_some() && self.playback.is_none() => {
+                Err("the video player failed to start".to_owned())
+            }
+            Some(surface) => surface.enter_full_screen().map_err(|e| e.to_string()),
+        };
+        if let Err(e) = entered {
+            self.set_persistent_status(format!("Full screen failed: {e}"), true);
+            cx.notify();
+            return;
+        }
+        let display = window.display(cx);
+        let monitor = display.as_ref().map_or_else(
+            || Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
+            |d| d.bounds(),
+        );
+        let window_h = px(PLAYER_BAR_HEIGHT + player_preview_band(f32::from(monitor.size.width)));
+        let bar_bounds = Bounds::new(
+            point(
+                monitor.origin.x,
+                monitor.origin.y + monitor.size.height - window_h,
+            ),
+            size(monitor.size.width, window_h),
+        );
+        let app = cx.entity();
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bar_bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: gpui::WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                display_id: display.map(|d| d.id()),
+                window_background: gpui::WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            move |window, cx| {
+                let bar = cx.new(|cx| PlayerBar::new(&app, window, cx));
+                let focus = bar.read(cx).focus_handle().clone();
+                window.focus(&focus, cx);
+                bar
+            },
+        );
+        self.full_screen = Some(FullScreenPlayer {
+            bar: None,
+            bar_hwnd: 0,
+            last_activity: Instant::now(),
+            bar_visible: true,
+            restore_error: None,
+            restore_error_shown: false,
+            bar_hovered: false,
+            seek_hover: None,
+            bar_hover_at: None,
+            preview_request: None,
+            preview_enabled: true,
+        });
+        cx.spawn(async move |this, cx| {
+            let opened = opening.await;
+            let _ = this.update(cx, |app, cx| app.attach_player_bar(opened, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn attach_player_bar(
+        &mut self,
+        opened: gpui::Result<gpui::WindowHandle<PlayerBar>>,
+        cx: &mut Context<Self>,
+    ) {
+        match opened {
+            Ok(bar) if self.full_screen.as_ref().is_some_and(|f| f.bar.is_none()) => {
+                let bar_hwnd = bar
+                    .update(cx, |_, window, _| extract_win32_hwnd(window))
+                    .unwrap_or(0);
+                if bar_hwnd != 0
+                    && let Some(surface) = self.video_surface()
+                {
+                    surface.own_overlay(bar_hwnd);
+                }
+                // The preview band above the bar must not take clicks from the video. If it
+                // cannot be made click-through, the bar drops the band and the preview.
+                let preview_enabled =
+                    bar_hwnd == 0 || pass_mouse_through_above(bar_hwnd, PLAYER_BAR_HEIGHT);
+                if !preview_enabled {
+                    diagnostics::record_session_event(
+                        "player_bar_preview_disabled",
+                        "SetWindowSubclass failed; the preview band was removed",
+                    );
+                }
+                if let Some(full_screen) = &mut self.full_screen {
+                    full_screen.bar_hwnd = bar_hwnd;
+                    full_screen.bar = Some(bar);
+                    full_screen.preview_enabled = preview_enabled;
+                }
+            }
+            // Full screen ended while the bar was opening.
+            Ok(bar) => close_player_bar(bar, cx),
+            // The video stays full screen; its popup still takes Escape, F, Space and arrows.
+            Err(e) => self.set_persistent_status(format!("Player bar failed: {e}"), true),
+        }
+        cx.notify();
+    }
+
+    /// Puts the video back in the stage and closes the player bar.
+    fn exit_full_screen(&mut self, cx: &mut Context<Self>) {
+        if self.leave_full_screen() {
+            // Hover previews may have replaced the filmstrip's pending thumbnail batch.
+            self.last_thumb_req_sig = None;
+            self.schedule_visible_thumbs(true);
+        }
+        self.close_stale_player_bar(cx);
+        cx.notify();
+    }
+
+    fn close_stale_player_bar(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = self.closing_player_bar.take() {
+            close_player_bar(bar, cx);
+        }
+    }
+
+    /// Returns the video to the stage and queues the bar window to close.
+    ///
+    /// If the video cannot be moved back it stays visible in the popup, full screen stays on,
+    /// and the error shows in the player bar, where the user is looking and nothing else
+    /// writes. Callers that would unload or hide the video must not proceed on false.
+    fn leave_full_screen(&mut self) -> bool {
+        let Some(bar) = self.full_screen.as_ref().map(|f| f.bar) else {
+            return true;
+        };
+        // A scrub or volume drag on the bar must not outlive full screen.
+        self.player_bar_end_scrub();
+        self.end_volume_drag();
+        let restored = self
+            .video_surface()
+            .map_or(Ok(()), VideoSurface::exit_full_screen);
+        if let Err(e) = restored {
+            let message = format!("Could not leave full screen: {e}");
+            if let Some(full_screen) = &mut self.full_screen {
+                full_screen.restore_error = Some(message.clone());
+                full_screen.restore_error_shown = false;
+                full_screen.last_activity = Instant::now();
+            }
+            self.set_persistent_status(message, true);
+            return false;
+        }
+        self.full_screen = None;
+        self.closing_player_bar = bar;
+        // The stage only moves the HWND when its bounds change, so forget the last ones.
+        self.last_video_phys.set((i32::MIN, 0, 0, 0));
+        true
+    }
+
+    /// Consumes every key in the app window while full screen; only the player keys act.
+    fn full_screen_capture_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let mods = ev.keystroke.modifiers;
+        if !mods.platform
+            && self.full_screen_key(mods.control, mods.shift, mods.alt, &ev.keystroke.key, cx)
+        {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    /// Handles a key pressed in the full screen popup or player bar. Returns whether it did.
+    fn full_screen_key(
+        &mut self,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(action) = player_key(ctrl, shift, alt, key) else {
+            return false;
+        };
+        match action {
+            PlayerKey::Exit => self.exit_full_screen(cx),
+            PlayerKey::TogglePlay => self.toggle_play_pause(),
+            PlayerKey::StepBack => self.step_frames(-1),
+            PlayerKey::StepForward => self.step_frames(1),
+            PlayerKey::JumpBack => self.seek_relative_seconds(-5.0),
+            PlayerKey::JumpForward => self.seek_relative_seconds(5.0),
+            PlayerKey::PreviousStop => self.jump_to_adjacent_nav(false),
+            PlayerKey::NextStop => self.jump_to_adjacent_nav(true),
+            PlayerKey::ShuttleReverse => self.shuttle_reverse(),
+            PlayerKey::ShuttleStop => self.shuttle_stop(),
+            PlayerKey::ShuttleForward => self.shuttle_forward(),
+            PlayerKey::ToggleLoop => self.toggle_audition_loop(),
+            PlayerKey::PreviewExport => self.toggle_preview_export(),
+            PlayerKey::Slower => self.set_playback_speed(self.playback_speed.step_slower()),
+            PlayerKey::Faster => self.set_playback_speed(self.playback_speed.step_faster()),
+            PlayerKey::VolumeUp | PlayerKey::VolumeDown if self.current_path.is_some() => {
+                let delta = if action == PlayerKey::VolumeUp {
+                    0.05
+                } else {
+                    -0.05
+                };
+                self.set_volume_fraction(step_volume_by_delta(self.volume, self.muted, delta));
+            }
+            PlayerKey::VolumeUp | PlayerKey::VolumeDown => {}
+        }
+        true
+    }
+
+    /// A volume drag on the full screen bar, held like the app window's so prefs save once.
+    fn begin_volume_drag(&mut self) {
+        self.drag_mode = Some(TimelineDrag::Volume {
+            pre_volume: self.volume,
+            pre_muted: self.muted,
+        });
+    }
+
+    fn end_volume_drag(&mut self) {
+        if matches!(self.drag_mode, Some(TimelineDrag::Volume { .. })) {
+            self.drag_mode = None;
+            self.persist_prefs();
+        }
+    }
+
+    fn note_full_screen_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(full_screen) = &mut self.full_screen else {
+            return;
+        };
+        full_screen.last_activity = Instant::now();
+        if full_screen.bar_visible {
+            return;
+        }
+        full_screen.bar_visible = true;
+        let bar_hwnd = full_screen.bar_hwnd;
+        if let Some(surface) = self.video_surface() {
+            surface.show_overlay(bar_hwnd, true);
+        }
+        cx.notify();
+    }
+
+    fn player_bar_visible(&self) -> bool {
+        self.full_screen.as_ref().is_some_and(|f| f.bar_visible)
+    }
+
+    fn set_player_bar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if let Some(full_screen) = &mut self.full_screen {
+            full_screen.bar_hovered = hovered;
+            full_screen.bar_hover_at = Some(Instant::now());
+            if !hovered {
+                full_screen.seek_hover = None;
+            }
+        }
+        self.note_full_screen_activity(cx);
+    }
+
+    /// The pointer over the seek bar at `x`, which is `sec` into the media, or off it.
+    fn set_seek_hover(&mut self, hover: Option<(f32, f64)>) {
+        if let Some(full_screen) = &mut self.full_screen {
+            full_screen.seek_hover = hover.map(|(x, sec)| SeekHover { x, sec });
+            full_screen.bar_hover_at = Some(Instant::now());
+        }
+        if let Some((_, sec)) = hover {
+            self.request_player_bar_thumb(sec);
+        }
+    }
+
+    fn seek_hover_x(&self) -> Option<f32> {
+        Some(self.full_screen.as_ref()?.seek_hover?.x)
+    }
+
+    fn player_preview_enabled(&self) -> bool {
+        self.full_screen.as_ref().is_some_and(|f| f.preview_enabled)
+    }
+
+    /// Whether trims snap to keyframes, the one rule keyframe snapping and ticks share.
+    fn snaps_to_keyframes(&self) -> bool {
+        self.keyframe_snap_media().is_some()
+    }
+
+    /// What the full screen seek bar shows: the edit state the main timeline draws.
+    fn seek_track_data(
+        &self,
+        palette: TimelinePalette,
+        hovered: bool,
+        track_w: f32,
+    ) -> SeekTrackData {
+        let snap = self.effective_snapshot();
+        let kept_segments = match (&self.media, &snap) {
+            (Some(media), Some(snap)) if self.merge_queue.is_none() => {
+                snap.resolve_kept(&media.index)
+            }
+            _ => Vec::new(),
+        };
+        let keyframe_ticks = match &self.media {
+            Some(m) if self.snaps_to_keyframes() => {
+                compute_ruler_keyframe_ticks(&m.index, 0.0, 1.0, track_w.max(240.0))
+            }
+            _ => Vec::new(),
+        };
+        SeekTrackData {
+            palette,
+            duration_sec: self.duration_sec,
+            playhead_sec: self.playhead_sec,
+            kept_segments,
+            active_segment: snap.as_ref().map_or(0, |s| s.active_segment),
+            pins_sec: self.pins_sec(),
+            keyframe_ticks,
+            media: self.media.clone(),
+            hovered,
+        }
+    }
+
+    fn preview_thumb_key(&self, sec: f64) -> Option<(ThumbKey, usize)> {
+        if self.duration_sec <= 0.0 || !self.loaded_media_has_video() {
+            return None;
+        }
+        let total = self
+            .current_filmstrip_layout()
+            .base_tiles
+            .saturating_mul(1 << PREVIEW_THUMB_LOD);
+        let tile_idx =
+            (((sec / self.duration_sec) * total as f64).floor().max(0.0) as usize).min(total - 1);
+        Some((
+            ThumbKey {
+                lod: PREVIEW_THUMB_LOD,
+                tile_idx,
+            },
+            total,
+        ))
+    }
+
+    /// The cached thumbnail nearest `sec`: the exact tile once decoded, else a coarser one.
+    fn player_bar_preview_thumb(&self, sec: f64) -> Option<Arc<gpui::RenderImage>> {
+        let (key, total) = self.preview_thumb_key(sec)?;
+        self.thumbs.lookup_with_fallback(key, total)
+    }
+
+    /// Asks the existing thumbnail worker for the precise tile under the pointer.
+    fn request_player_bar_thumb(&mut self, sec: f64) {
+        let Some((key, total)) = self.preview_thumb_key(sec) else {
+            return;
+        };
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        let pending = self.full_screen.as_ref().is_some_and(|f| {
+            f.preview_request
+                .is_some_and(|(asked, at)| asked == key && at.elapsed() < PREVIEW_REQUEST_RETRY)
+        });
+        if pending || self.thumbs.has_exact(key) {
+            return;
+        }
+        if let Some(full_screen) = &mut self.full_screen {
+            full_screen.preview_request = Some((key, Instant::now()));
+        }
+        #[cfg(test)]
+        {
+            self.preview_thumb_requests += 1;
+        }
+        let layout = FilmstripLayout {
+            total_tiles: total,
+            ..self.current_filmstrip_layout()
+        };
+        let center = layout.tile_center_sec(key.tile_idx, self.duration_sec);
+        self.thumb_worker
+            .request_tiles(self.job_gen, path, 160, 90, true, vec![(key, center)]);
+    }
+
+    fn full_screen_restore_error(&self) -> Option<&str> {
+        self.full_screen.as_ref()?.restore_error.as_deref()
+    }
+
+    /// The player bar scrubs through the same seeks as a drag on the main ruler.
+    fn player_bar_begin_scrub(&mut self, sec: f64) {
+        self.drag_mode = Some(TimelineDrag::Scrub(self.drag_origin()));
+        self.seek_to_seconds(sec);
+    }
+
+    fn player_bar_scrub_to(&mut self, sec: f64) {
+        self.seek_to_seconds_scrub(sec);
+    }
+
+    fn player_bar_end_scrub(&mut self) {
+        if matches!(self.drag_mode, Some(TimelineDrag::Scrub(_))) {
+            self.drag_mode = None;
+            self.seek_to_seconds(self.playhead_sec);
+        }
+    }
+
+    /// Applies input from the native popup, closes full screen once the video is gone, and
+    /// hides the player bar after the mouse goes idle.
+    fn poll_full_screen(&mut self, cx: &mut Context<Self>) {
+        self.close_stale_player_bar(cx);
+        if self.full_screen.is_none() {
+            return;
+        }
+        let inputs = self
+            .video_surface()
+            .map(VideoSurface::drain_full_screen_input)
+            .unwrap_or_default();
+        for input in inputs {
+            self.apply_full_screen_input(input, cx);
+        }
+        // A failed restore already reported itself; retrying every tick would only repeat it.
+        if !self.shows_video_host() && self.full_screen_restore_error().is_none() {
+            self.exit_full_screen(cx);
+            return;
+        }
+        if let Some(sec) = self
+            .full_screen
+            .as_ref()
+            .and_then(|f| f.seek_hover)
+            .map(|h| h.sec)
+        {
+            self.request_player_bar_thumb(sec);
+        }
+        let Some(full_screen) = &mut self.full_screen else {
+            return;
+        };
+        // The bar window may miss the pointer leaving through its click-through band, so check
+        // where the cursor really is.
+        if full_screen.bar_hwnd != 0
+            && (full_screen.bar_hovered || full_screen.seek_hover.is_some())
+            && !cursor_over_bottom_strip(full_screen.bar_hwnd, PLAYER_BAR_HEIGHT)
+        {
+            full_screen.bar_hovered = false;
+            full_screen.seek_hover = None;
+            cx.notify();
+        }
+        if full_screen.restore_error.is_some() && !full_screen.restore_error_shown {
+            full_screen.restore_error_shown = true;
+            cx.notify();
+        }
+        let visible = self.is_paused
+            || full_screen.bar_hovered
+            || full_screen.last_activity.elapsed() < PLAYER_BAR_IDLE
+            || full_screen.restore_error.is_some()
+            || matches!(self.drag_mode, Some(TimelineDrag::Scrub(_)));
+        if visible != full_screen.bar_visible {
+            full_screen.bar_visible = visible;
+            let bar_hwnd = full_screen.bar_hwnd;
+            if let Some(surface) = self.video_surface() {
+                surface.show_overlay(bar_hwnd, visible);
+            }
+            cx.notify();
+        }
+    }
+
+    fn apply_full_screen_input(&mut self, input: FullScreenInput, cx: &mut Context<Self>) {
+        match input {
+            FullScreenInput::Key {
+                vk,
+                ctrl,
+                shift,
+                alt,
+            } => {
+                if let Some(key) = virtual_key_name(vk) {
+                    self.full_screen_key(ctrl, shift, alt, key, cx);
+                }
+            }
+            FullScreenInput::MouseMoved(at) => {
+                // The popup only sees the pointer off the bar: the band above the bar is
+                // click-through, and the bar window may never hear that the pointer left it.
+                // A move queued before the bar last saw the pointer is stale and changes nothing.
+                if let Some(full_screen) = &mut self.full_screen
+                    && full_screen.bar_hover_at.is_none_or(|bar_at| at > bar_at)
+                {
+                    full_screen.bar_hovered = false;
+                    full_screen.seek_hover = None;
+                }
+                self.note_full_screen_activity(cx);
+            }
+            FullScreenInput::Clicked => {
+                self.stage_click_prev_playing = Some(!self.is_paused);
+                self.toggle_play_pause();
+                self.note_full_screen_activity(cx);
+            }
+            FullScreenInput::DoubleClicked => {
+                if let Some(pre_playing) = self.stage_click_prev_playing.take() {
+                    self.set_playing(pre_playing);
+                }
+                self.exit_full_screen(cx);
+            }
+            FullScreenInput::CloseRequested => self.exit_full_screen(cx),
+        }
+        cx.notify();
     }
 
     fn current_timeline_width_px(&self) -> f32 {
@@ -4742,7 +5503,7 @@ impl ShearApp {
     }
 
     fn open_media_inner(&mut self, path: PathBuf, preserve_overwrite: bool) -> bool {
-        if self.replacing_source() {
+        if self.replacing_source() || !self.leave_full_screen() {
             return false;
         }
         if !path_exists_extended(&path) {
@@ -4751,7 +5512,9 @@ impl ShearApp {
         }
         self.status.begin_index(&path, preserve_overwrite);
         self.reset_status_scrolls();
-        self.reset_document();
+        if !self.reset_document() {
+            return false;
+        }
         self.export_container = ContainerFormat::default_for_source(&path, &[], &[]);
         if self.export_container.is_audio_only() && self.export_mode != ExportMode::Lossless {
             self.export_mode = ExportMode::Lossless;
@@ -4784,10 +5547,9 @@ impl ShearApp {
 
     /// An emptied merge queue has no clip to preview, so the stage goes back to its dropzone.
     fn close_preview(&mut self) {
-        if self.current_path.is_none() {
+        if self.current_path.is_none() || !self.reset_document() {
             return;
         }
-        self.reset_document();
         self.set_persistent_status("", false);
         if let Some(host) = &self.video_host {
             host.set_visible(false);
@@ -4800,7 +5562,11 @@ impl ShearApp {
 
     /// Forgets the open file, its edits and its export settings. New generations turn away
     /// whatever the workers still send for it.
-    fn reset_document(&mut self) {
+    /// Returns false, changing nothing, while the video cannot leave full screen.
+    fn reset_document(&mut self) -> bool {
+        if !self.leave_full_screen() {
+            return false;
+        }
         self.job_gen = self.job_gen.next();
         self.waveform_gen = self.waveform_gen.next();
         self.export_speed = ExportSpeed::Normal;
@@ -4869,9 +5635,14 @@ impl ShearApp {
         self.indexing_busy = false;
         self.waveform_busy = false;
         self.preserve_status_after_index_gen = None;
+        true
     }
 
-    fn release_open_source_handles(&mut self) {
+    /// Returns false, releasing nothing, while the video cannot leave full screen.
+    fn release_open_source_handles(&mut self) -> bool {
+        if !self.leave_full_screen() {
+            return false;
+        }
         self.stop_preview_mode();
         self.is_paused = true;
         self.shuttle_rate = 1.0;
@@ -4892,6 +5663,7 @@ impl ShearApp {
         if let Some(pb) = &self.playback {
             let _ = pb.unload_sync(Duration::from_secs(2));
         }
+        true
     }
 
     fn reload_source_after_failed_overwrite(&mut self, err_status: String) {
@@ -5050,6 +5822,8 @@ impl ShearApp {
 
     /// Closing never interrupts a commit, and asks before it cancels an export or drops edits.
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Any close prompt belongs over the app window, and the bar window must not outlive it.
+        self.exit_full_screen(cx);
         self.capture_window_size(window);
         let decision = window_close_decision(
             self.is_automated_run,
@@ -5787,10 +6561,11 @@ impl ShearApp {
                     changed = true;
                 }
                 Ok(ExportEvent::ReleaseSource { ack }) => {
-                    let allow =
-                        job.can_abort() && job.replaces_source && job.matches_document(self);
+                    let allow = job.can_abort()
+                        && job.replaces_source
+                        && job.matches_document(self)
+                        && self.release_open_source_handles();
                     if allow {
-                        self.release_open_source_handles();
                         job.phase = ExportPhase::Committing;
                         self.set_persistent_status(job.busy_label(), false);
                         changed = true;
@@ -6283,6 +7058,10 @@ impl ShearApp {
     }
 
     fn toggle_play_pause(&mut self) {
+        #[cfg(test)]
+        {
+            self.play_toggle_requests += 1;
+        }
         self.stop_preview_mode();
         self.shuttle_rate = 1.0;
         if let Some(pb) = &self.playback {
@@ -6484,6 +7263,42 @@ impl ShearApp {
         }
         if !matches!(self.drag_mode, Some(TimelineDrag::Volume { .. })) {
             self.persist_prefs();
+        }
+    }
+
+    /// Click on the speed control: the next speed.
+    fn cycle_playback_speed(&mut self) {
+        if self.current_path.is_some() {
+            self.set_playback_speed(self.playback_speed.cycle_next());
+        }
+    }
+
+    /// Right-click on the speed control: back to normal speed. Returns whether it applied.
+    fn reset_playback_speed(&mut self) -> bool {
+        if self.current_path.is_none() {
+            return false;
+        }
+        self.set_playback_speed(PlaybackSpeed::Normal);
+        true
+    }
+
+    /// Scroll on the speed control. Returns whether the speed changed.
+    fn scroll_playback_speed(&mut self, delta: ScrollDelta) -> bool {
+        if self.current_path.is_none() {
+            return false;
+        }
+        match step_playback_speed_from_scroll(self.playback_speed, delta) {
+            Some(next) if next != self.playback_speed => {
+                self.set_playback_speed(next);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn toggle_audition_loop(&mut self) {
+        if self.current_path.is_some() {
+            self.audition_loop = !self.audition_loop;
         }
     }
 
@@ -6881,7 +7696,7 @@ impl ShearApp {
         }
     }
 
-    fn video_context_menu_items(&self, is_maximized: bool) -> Vec<ContextMenuItem> {
+    fn video_context_menu_items(&self, is_full_screen: bool) -> Vec<ContextMenuItem> {
         let (has_segments, trimmed_or_multi) =
             if let (Some(media), Some(snap)) = (&self.media, self.effective_snapshot()) {
                 let frame_count = media.index.frame_count();
@@ -6910,7 +7725,13 @@ impl ShearApp {
             self.preview_mode == Some(PreviewMode::ExportAll),
             has_segments,
             trimmed_or_multi,
-            is_maximized,
+            if is_full_screen {
+                FullScreenItem::Exit
+            } else if self.shows_video_host() {
+                FullScreenItem::Enter
+            } else {
+                FullScreenItem::Unavailable
+            },
             can_snapshot,
             can_rotate,
             self.merge_queue.is_some(),
@@ -6918,25 +7739,25 @@ impl ShearApp {
         )
     }
 
-    fn show_video_context_menu(&mut self, is_maximized: bool, cx: &mut Context<Self>) {
+    fn show_video_context_menu(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.modal_busy || self.parent_hwnd == 0 || self.current_path.is_none() {
             return;
         }
-        let items = self.video_context_menu_items(is_maximized);
+        let items = self.video_context_menu_items(self.full_screen.is_some());
         self.modal_busy = true;
         let parent_hwnd = self.parent_hwnd;
         let menu_job_gen = self.job_gen;
 
         // Defer `TrackPopupMenuEx` off GPUI's input-dispatch stack so `AppCell` is unborrowed
         // while Win32 pumps messages re-entrantly during the modal menu loop.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let cmd = show_context_menu_at_cursor(parent_hwnd, &items);
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.modal_busy = false;
                 if let Some(cmd) = cmd
                     && view.job_gen == menu_job_gen
                 {
-                    view.apply_video_context_menu_action(cmd, cx);
+                    view.apply_video_context_menu_action(cmd, window, cx);
                 }
                 cx.notify();
             });
@@ -6944,7 +7765,12 @@ impl ShearApp {
         .detach();
     }
 
-    fn apply_video_context_menu_action(&mut self, cmd: u32, cx: &mut Context<Self>) {
+    fn apply_video_context_menu_action(
+        &mut self,
+        cmd: u32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         match cmd {
             MENU_VIDEO_TOGGLE_PLAY => self.toggle_play_pause(),
             MENU_PREVIEW_EXPORT => self.toggle_preview_export(),
@@ -6960,7 +7786,7 @@ impl ShearApp {
                 self.viewport.reset();
                 self.schedule_visible_thumbs(true);
             }
-            MENU_TOGGLE_MAXIMIZE => toggle_window_maximized(self.parent_hwnd),
+            MENU_TOGGLE_FULL_SCREEN => self.toggle_full_screen(window, cx),
             _ => {}
         }
     }
@@ -9721,9 +10547,10 @@ impl ShearApp {
                 self.apply_volume();
             }
             EscapeAction::CancelPointer => {}
-            EscapeAction::Dismiss | EscapeAction::ClosedExportRow | EscapeAction::AbortExport => {
-                return;
-            }
+            EscapeAction::ExitFullScreen
+            | EscapeAction::Dismiss
+            | EscapeAction::ClosedExportRow
+            | EscapeAction::AbortExport => return,
         }
         self.schedule_visible_thumbs(true);
     }
@@ -9883,6 +10710,7 @@ impl ShearApp {
             &event.keystroke,
             &mut self.drag_mode,
             has_pointer,
+            self.full_screen.is_some(),
             self.modal_busy
                 || self.inspector.size_limit_edit.is_some()
                 || self.timecode_edit.is_some(),
@@ -9890,6 +10718,7 @@ impl ShearApp {
             can_abort_export,
         ) {
             match action {
+                EscapeAction::ExitFullScreen => self.exit_full_screen(cx),
                 EscapeAction::AbortExport => self.abort_export(),
                 EscapeAction::ClosedExportRow => self.inspector.close_export_controls(),
                 EscapeAction::Dismiss => {
@@ -10195,6 +11024,7 @@ impl ShearApp {
             (true, false, "y") | (true, true, "z") => self.redo(),
             (false, false, "pageup") => self.open_adjacent(-1, cx),
             (false, false, "pagedown") => self.open_adjacent(1, cx),
+            (false, false, "f" | "f11") => self.toggle_full_screen(window, cx),
             (false, false, "space") => {
                 if self.focus_handle.is_focused(window) {
                     self.toggle_play_pause();
@@ -10228,7 +11058,7 @@ impl ShearApp {
             }
             (false, false, "s") => self.split_at_playhead(),
             (false, false, "m") => self.toggle_pin_at_playhead(),
-            (false, false, "\\") => self.audition_loop = !self.audition_loop,
+            (false, false, "\\") => self.toggle_audition_loop(),
             (false, false, "1") => {
                 self.set_inspector_open(true);
                 self.inspector.select_tab(InspectorTab::Segments);
@@ -13068,6 +13898,7 @@ impl ShearApp {
                                         .child(
                                             div()
                                                 .id(("seg-grip", idx))
+                                                .debug_selector(move || format!("seg-grip-{idx}"))
                                                 .group("seg-grip")
                                                 .w(px(TRIM_GRIP_W))
                                                 .h(px(24.0))
@@ -16891,7 +17722,7 @@ impl ShearApp {
         } else {
             1280.0
         };
-        let side_w = ((safe_viewport_w - 24.0 - DECK_CENTER_W) * 0.5).max(0.0);
+        let side_w = ((safe_viewport_w - 24.0 - deck_center_w(compact_deck)) * 0.5).max(0.0);
         let left_usable_w = (side_w - side_pad).max(0.0);
         let dur_text = format!("/ {}", format_timecode(self.duration_sec));
         let dur_slot_w = f32::from(shape_line_width(
@@ -17043,6 +17874,7 @@ impl ShearApp {
         };
 
         div()
+            .debug_selector(|| "bottom-deck".into())
             .h(px(Theme::BOTTOM_DECK_HEIGHT))
             .w_full()
             .flex_none()
@@ -17490,10 +18322,8 @@ impl ShearApp {
                                 ))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        if this.current_path.is_some() {
-                                            this.audition_loop = !this.audition_loop;
-                                            cx.notify();
-                                        }
+                                        this.toggle_audition_loop();
+                                        cx.notify();
                                     },
                                 )),
                             )
@@ -17678,7 +18508,7 @@ impl ShearApp {
                                     .debug_selector(|| "btn-playback-speed".into())
                                     .group("btn-playback-speed")
                                     .flex_none()
-                                    .w(px(DECK_SPEED_W))
+                                    .w(px(deck_speed_w(compact_deck)))
                                     .h(px(Theme::BUTTON_HEIGHT))
                                     .px(px(4.0))
                                     .rounded(px(Theme::button_radius()))
@@ -17712,18 +18542,13 @@ impl ShearApp {
                                     .active(move |s| s.bg(spd_press_bg))
                                     .focus_visible(move |s| s.shadow(spd_focus.clone()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.current_path.is_some() {
-                                            this.set_playback_speed(
-                                                this.playback_speed.cycle_next(),
-                                            );
-                                            cx.notify();
-                                        }
+                                        this.cycle_playback_speed();
+                                        cx.notify();
                                     }))
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(|this, _, _, cx| {
-                                            if this.current_path.is_some() {
-                                                this.set_playback_speed(PlaybackSpeed::Normal);
+                                            if this.reset_playback_speed() {
                                                 cx.stop_propagation();
                                                 cx.notify();
                                             }
@@ -17731,30 +18556,43 @@ impl ShearApp {
                                     )
                                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                                         cx.stop_propagation();
-                                        if this.current_path.is_none() {
-                                            return;
-                                        }
-                                        if let Some(next) = step_playback_speed_from_scroll(
-                                            this.playback_speed,
-                                            ev.delta,
-                                        ) && next != this.playback_speed
-                                        {
-                                            this.set_playback_speed(next);
+                                        if this.scroll_playback_speed(ev.delta) {
                                             cx.notify();
                                         }
                                     }))
-                                    .child(if speed_is_default {
-                                        icon_tinted(
-                                            Glyph::Gauge,
-                                            13.0,
-                                            theme.text_muted,
-                                            "btn-playback-speed",
-                                            theme.text,
-                                        )
-                                    } else {
-                                        icon(Glyph::Gauge, 13.0, theme.accent_strong)
+                                    .when(!compact_deck, |el| {
+                                        el.child(if speed_is_default {
+                                            icon_tinted(
+                                                Glyph::Gauge,
+                                                13.0,
+                                                theme.text_muted,
+                                                "btn-playback-speed",
+                                                theme.text,
+                                            )
+                                        } else {
+                                            icon(Glyph::Gauge, 13.0, theme.accent_strong)
+                                        })
                                     })
                                     .child(speed_label)
+                            })
+                            .child({
+                                let can_full_screen = self.shows_video_host();
+                                icon_button(
+                                    "btn-full-screen",
+                                    theme,
+                                    Glyph::FullScreen,
+                                    false,
+                                    !can_full_screen,
+                                )
+                                .debug_selector(|| "btn-full-screen".into())
+                                .when(can_full_screen, |el| {
+                                    el.tooltip(tooltip("Full screen", Some("F"))).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.toggle_full_screen(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                })
                             }),
                     )
                     .child(
@@ -19042,15 +19880,12 @@ impl Render for ShearApp {
         };
 
         let (can_undo, can_redo) = self.history_steps();
+        let show_video_host = self.shows_video_host();
+        let video_in_stage = show_video_host && self.full_screen.is_none();
         let show_inspector = self.inspector_open
             && (has_media
                 || self.merge_queue.is_some()
                 || self.inspector.tab == InspectorTab::Shortcuts);
-
-        let has_video_stream = self.loaded_media_has_video();
-        let show_video_host = has_media
-            && (has_video_stream
-                || (self.media.is_none() && !self.export_container.is_audio_only()));
         let show_audio_stage = has_media && !show_video_host;
         let stage_w = if show_inspector {
             (f32::from(window.viewport_size().width) - Theme::INSPECTOR_WIDTH).max(0.0)
@@ -19082,6 +19917,7 @@ impl Render for ShearApp {
         // Only the inactive HWND variants may draw GPUI content inside the stage.
         let video_stage = div()
             .id("video-stage")
+            .debug_selector(|| "video-stage".into())
             .flex_1()
             .h_full()
             .bg(theme.bg)
@@ -19090,7 +19926,7 @@ impl Render for ShearApp {
                 el.cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                             if ev.click_count == 1 {
                                 let was_playing = !this.is_paused;
                                 this.stage_click_prev_playing = Some(was_playing);
@@ -19100,7 +19936,7 @@ impl Render for ShearApp {
                                     this.set_playing(pre_playing);
                                 }
                                 if ev.click_count == 2 {
-                                    toggle_window_maximized(this.parent_hwnd);
+                                    this.toggle_full_screen(window, cx);
                                 }
                             }
                             cx.notify();
@@ -19109,14 +19945,14 @@ impl Render for ShearApp {
                     .on_mouse_up(
                         MouseButton::Right,
                         cx.listener(|this, _: &MouseUpEvent, window, cx| {
-                            this.show_video_context_menu(window.is_maximized(), cx);
+                            this.show_video_context_menu(window, cx);
                         }),
                     )
             })
             .child(
                 canvas(
                     move |bounds, _window, _cx| {
-                        if show_video_host && let Some(raw_hwnd) = host_hwnd {
+                        if video_in_stage && let Some(raw_hwnd) = host_hwnd {
                             let x = (f32::from(bounds.origin.x) * scale).round() as i32;
                             let y = (f32::from(bounds.origin.y) * scale).round() as i32;
                             let w = (f32::from(bounds.size.width) * scale).round().max(1.0) as i32;
@@ -19638,6 +20474,13 @@ impl Render for ShearApp {
                     if had_drag || cleared {
                         cx.notify();
                     }
+                }
+            }))
+            // In full screen only the player keys act, and they act before any focused child
+            // (a segment grip, a button) can see the key.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if this.full_screen.is_some() {
+                    this.full_screen_capture_key(ev, cx);
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -21559,7 +22402,15 @@ mod tests {
     #[test]
     fn video_context_menu_builder_adapts_labels_and_reset_visibility() {
         let paused_clean = build_video_context_menu_items(
-            true, false, true, false, false, true, true, false, None,
+            true,
+            false,
+            true,
+            false,
+            FullScreenItem::Enter,
+            true,
+            true,
+            false,
+            None,
         );
         assert!(paused_clean.iter().any(|i| matches!(
             i,
@@ -21612,10 +22463,11 @@ mod tests {
         assert!(paused_clean.iter().any(|i| matches!(
             i,
             ContextMenuItem::Command {
-                id: MENU_TOGGLE_MAXIMIZE,
+                id: MENU_TOGGLE_FULL_SCREEN,
                 label,
+                enabled: true,
                 ..
-            } if label == "Maximize"
+            } if label == "Full screen"
         )));
 
         let playing_trimmed_max = build_video_context_menu_items(
@@ -21623,7 +22475,7 @@ mod tests {
             true,
             true,
             true,
-            true,
+            FullScreenItem::Exit,
             false,
             false,
             false,
@@ -21696,10 +22548,31 @@ mod tests {
         assert!(playing_trimmed_max.iter().any(|i| matches!(
             i,
             ContextMenuItem::Command {
-                id: MENU_TOGGLE_MAXIMIZE,
+                id: MENU_TOGGLE_FULL_SCREEN,
                 label,
+                enabled: true,
                 ..
-            } if label == "Restore"
+            } if label == "Exit full screen"
+        )));
+
+        let audio_only = build_video_context_menu_items(
+            true,
+            false,
+            true,
+            false,
+            FullScreenItem::Unavailable,
+            false,
+            false,
+            false,
+            None,
+        );
+        assert!(audio_only.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Command {
+                id: MENU_TOGGLE_FULL_SCREEN,
+                enabled: false,
+                ..
+            }
         )));
     }
 
@@ -23604,6 +24477,7 @@ mod tests {
         const ACTION_GROUP_W: f32 = (4.0 * CONTROL_BTN_W) + (3.0 * 2.0);
         const DECK_ALIGN_W: f32 = 4.0 + 16.0 + 11.0 + 4.0 + 29.0 + 2.0;
 
+        const FULL_SCREEN_SLOT_W: f32 = 2.0 + CONTROL_BTN_W;
         for speed in PlaybackSpeed::ALL {
             let speed_label_w = speed.label().chars().count() as f32 * 7.2;
             let speed_natural_w = 2.0 + 8.0 + 13.0 + 4.0 + speed_label_w;
@@ -23612,12 +24486,23 @@ mod tests {
                 "speed label {:?} natural width ({speed_natural_w:.1}px) exceeds DECK_SPEED_W ({DECK_SPEED_W:.1}px)",
                 speed.label()
             );
-            let center_w = TRANSPORT_W + SPEED_SEP_W + DECK_SPEED_W;
-            assert!((center_w - DECK_CENTER_W).abs() < 1e-3);
+            let compact_natural_w = 2.0 + 8.0 + speed_label_w;
+            assert!(
+                compact_natural_w <= DECK_SPEED_W_COMPACT,
+                "speed label {:?} ({compact_natural_w:.1}px) overflows the compact speed control",
+                speed.label()
+            );
 
             for width in 960..=1280 {
                 let viewport_w = width as f32;
                 let compact = viewport_w < DECK_COMPACT_BREAKPOINT_W;
+                let speed_w = if compact {
+                    DECK_SPEED_W_COMPACT
+                } else {
+                    DECK_SPEED_W
+                };
+                let center_w = TRANSPORT_W + SPEED_SEP_W + speed_w + FULL_SCREEN_SLOT_W;
+                assert!((center_w - deck_center_w(compact)).abs() < 1e-3);
                 let inner_w = viewport_w - (2.0 * DECK_PAD_X);
                 let side_w = (inner_w - center_w) * 0.5;
                 let vol_w = if compact { 40.0 } else { VOL_TRACK_W };
@@ -24296,11 +25181,11 @@ mod tests {
             };
             let drag = TimelineDrag::Scrub(origin);
             assert_eq!(
-                escape_action(&key, &mut Some(drag), true, false, false, true),
+                escape_action(&key, &mut Some(drag), true, false, false, false, true),
                 Some(EscapeAction::RestoreTimeline(origin))
             );
             assert_eq!(
-                escape_action(&key, &mut None, true, false, false, true),
+                escape_action(&key, &mut None, true, false, false, false, true),
                 Some(EscapeAction::CancelPointer)
             );
         }
@@ -24327,7 +25212,7 @@ mod tests {
         });
         assert_eq!(preview_snapshot(&snap, None, drag).pins, [FrameIndex(215)]);
         assert_eq!(
-            escape_action(&key, &mut drag, true, false, true, false),
+            escape_action(&key, &mut drag, true, false, false, true, false),
             Some(EscapeAction::RestoreTimeline(origin))
         );
         assert_eq!(preview_snapshot(&snap, None, drag).pins, [FrameIndex(60)]);
@@ -24362,7 +25247,7 @@ mod tests {
             assert!(viewport.scroll_norm > origin.viewport.scroll_norm);
             let mut drag = Some(mode);
             let Some(EscapeAction::RestoreTimeline(restored)) =
-                escape_action(&key, &mut drag, true, false, false, false)
+                escape_action(&key, &mut drag, true, false, false, false, false)
             else {
                 panic!("expected timeline rollback")
             };
@@ -24413,6 +25298,7 @@ mod tests {
                 &mut None,
                 false,
                 false,
+                false,
                 inspector.export_row_visible(exporting),
                 exporting,
             )
@@ -24442,7 +25328,7 @@ mod tests {
             start_scroll: viewport.scroll_norm,
         };
         assert_eq!(
-            escape_action(&key, &mut Some(pan), true, false, false, false),
+            escape_action(&key, &mut Some(pan), true, false, false, false, false),
             Some(EscapeAction::RestoreScroll(0.25))
         );
         for part in [
@@ -24456,7 +25342,7 @@ mod tests {
                 pre_viewport: viewport,
             };
             assert_eq!(
-                escape_action(&key, &mut Some(drag), true, false, false, false),
+                escape_action(&key, &mut Some(drag), true, false, false, false, false),
                 Some(EscapeAction::RestoreViewport(viewport))
             );
         }
@@ -24474,7 +25360,7 @@ mod tests {
                 pre_muted: muted,
             };
             assert_eq!(
-                escape_action(&key, &mut Some(drag), true, false, false, false),
+                escape_action(&key, &mut Some(drag), true, false, false, false, false),
                 Some(EscapeAction::RestoreVolume(0.65, muted))
             );
         }
@@ -24487,16 +25373,30 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            escape_action(&key, &mut None, false, true, false, true),
+            escape_action(&key, &mut None, false, false, true, false, true),
             None
         );
         assert_eq!(
-            escape_action(&key, &mut None, false, false, false, true),
+            escape_action(&key, &mut None, false, false, false, false, true),
             Some(EscapeAction::AbortExport)
         );
         assert_eq!(
-            escape_action(&key, &mut None, false, false, false, false),
+            escape_action(&key, &mut None, false, false, false, false, false),
             Some(EscapeAction::Dismiss)
+        );
+        // Full screen hides the export controls, so Escape leaves full screen before it aborts.
+        // An open timecode edit in the deck still takes Escape first.
+        assert_eq!(
+            escape_action(&key, &mut None, false, true, true, false, true),
+            None
+        );
+        assert_eq!(
+            escape_action(&key, &mut None, false, true, false, true, true),
+            Some(EscapeAction::ExitFullScreen)
+        );
+        assert_eq!(
+            escape_action(&key, &mut None, true, true, false, false, false),
+            Some(EscapeAction::CancelPointer)
         );
         assert!(matches!(
             ExportEvent::media_error(shear_media::MediaError::Cancelled),
@@ -28643,15 +29543,15 @@ mod tests {
         };
         assert_eq!(menu(cx), entries(true, false));
 
-        app.update(cx, |a, cx| {
-            a.apply_video_context_menu_action(MENU_PREV_MEDIA, cx)
+        app.update_in(cx, |a, window, cx| {
+            a.apply_video_context_menu_action(MENU_PREV_MEDIA, window, cx)
         });
         assert_eq!(merge_order(&app, cx), merge_names(&["c.mp4", "b.mp4"], 0));
         assert_eq!(app.read_with(cx, |a, _| a.current_path.clone()), Some(c));
         assert_eq!(menu(cx), entries(false, true));
 
-        app.update(cx, |a, cx| {
-            a.apply_video_context_menu_action(MENU_NEXT_MEDIA, cx)
+        app.update_in(cx, |a, window, cx| {
+            a.apply_video_context_menu_action(MENU_NEXT_MEDIA, window, cx)
         });
         assert_eq!(merge_order(&app, cx), merge_names(&["c.mp4", "b.mp4"], 1));
         assert_eq!(app.read_with(cx, |a, _| a.current_path.clone()), Some(b));
@@ -28981,8 +29881,8 @@ mod tests {
         assert_eq!(previewing(cx), None);
         cx.simulate_click(button.center(), Default::default());
         assert_eq!(previewing(cx), None);
-        app.update(cx, |a, cx| {
-            a.apply_video_context_menu_action(MENU_PREVIEW_EXPORT, cx)
+        app.update_in(cx, |a, window, cx| {
+            a.apply_video_context_menu_action(MENU_PREVIEW_EXPORT, window, cx)
         });
         assert_eq!(previewing(cx), None);
 
@@ -34087,6 +34987,8 @@ mod tests {
             size(px(1048.0), px(700.0)),
             size(px(1067.0), px(700.0)),
             size(px(1068.0), px(700.0)),
+            size(px(1087.0), px(700.0)),
+            size(px(1088.0), px(700.0)),
             size(px(1280.0), px(800.0)),
         ] {
             cx.simulate_resize(sz);
@@ -34105,15 +35007,26 @@ mod tests {
                 let zoom_fit = cx.debug_bounds("btn-zoom-fit").unwrap();
                 let zoom_in = cx.debug_bounds("btn-zoom-in").unwrap();
 
+                let compact = f32::from(sz.width) < DECK_COMPACT_BREAKPOINT_W;
+                let center_w = deck_center_w(compact);
+                let speed_w = deck_speed_w(compact);
                 assert!(
-                    (f32::from(center_zone.size.width) - DECK_CENTER_W).abs() <= 1.0,
-                    "{sz:?} {speed:?}: center zone width {:?} drifted from {DECK_CENTER_W}",
+                    (f32::from(center_zone.size.width) - center_w).abs() <= 1.0,
+                    "{sz:?} {speed:?}: center zone width {:?} drifted from {center_w}",
                     center_zone.size.width
                 );
                 assert!(
-                    (f32::from(speed_btn.size.width) - DECK_SPEED_W).abs() <= 0.5,
-                    "{sz:?} {speed:?}: speed button width {:?} != {DECK_SPEED_W}",
+                    (f32::from(speed_btn.size.width) - speed_w).abs() <= 0.5,
+                    "{sz:?} {speed:?}: speed button width {:?} != {speed_w}",
                     speed_btn.size.width
+                );
+                // The full screen button sits in the cluster, right after the speed control.
+                let full_screen_btn = cx.debug_bounds("btn-full-screen").unwrap();
+                assert!(
+                    full_screen_btn.left() >= speed_btn.right()
+                        && full_screen_btn.right() <= center_zone.right() + px(0.5)
+                        && full_screen_btn.right() <= keyframe_btn.left() + px(0.5),
+                    "{sz:?} {speed:?}: btn-full-screen {full_screen_btn:?} is not between speed {speed_btn:?} and the right zone"
                 );
                 let speed_text_w = shape_text_width(
                     cx,
@@ -34126,8 +35039,9 @@ mod tests {
                         FontWeight::SEMIBOLD
                     },
                 );
+                let icon_w = if compact { 0.0 } else { 13.0 + 4.0 };
                 assert!(
-                    speed_text_w + px(2.0 + 8.0 + 13.0 + 4.0) <= speed_btn.size.width + px(0.5),
+                    speed_text_w + px(2.0 + 8.0 + icon_w) <= speed_btn.size.width + px(0.5),
                     "{sz:?} {speed:?}: speed label {:?} ({speed_text_w:?}) clipped in {:?}",
                     speed.label(),
                     speed_btn.size.width
@@ -35130,5 +36044,1114 @@ mod tests {
         });
         assert_eq!(repaired.start, FrameIndex(120));
         assert_eq!(repaired.end, FrameIndex(300));
+    }
+
+    #[gpui::test]
+    fn full_screen_moves_only_the_video_and_its_player_bar_scrubs(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| {
+            a.test_video_surface = Some(TestVideoSurface::default())
+        });
+        let viewport = size(px(1280.0), px(800.0));
+        cx.simulate_resize(viewport);
+        app.update(cx, |a, cx| {
+            a.set_inspector_open(true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let layout = |cx: &mut gpui::VisualTestContext| {
+            let bounds = [
+                "video-stage",
+                "bottom-deck",
+                "inspector-panel",
+                "btn-full-screen",
+            ]
+            .map(|sel| cx.debug_bounds(sel));
+            let window = cx.update(|window, _| (window.viewport_size(), window.is_fullscreen()));
+            (bounds, window)
+        };
+        let windowed = layout(cx);
+        assert!(windowed.0.iter().all(Option::is_some));
+        let is_full_screen =
+            |cx: &mut gpui::VisualTestContext| app.read_with(cx, |a, _| a.full_screen.is_some());
+        let bar_cx = |cx: &mut gpui::VisualTestContext| {
+            let bar = app
+                .read_with(cx, |a, _| a.full_screen.as_ref().and_then(|f| f.bar))
+                .expect("the player bar window opens with full screen");
+            gpui::VisualTestContext::from_window(bar.into(), cx)
+        };
+        let windows = |cx: &mut gpui::VisualTestContext| cx.windows().len();
+        let main_only = windows(cx);
+
+        let button = cx.debug_bounds("btn-full-screen").unwrap().center();
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        assert!(is_full_screen(cx));
+        assert_eq!(
+            windows(cx),
+            main_only + 1,
+            "the player bar is its own window"
+        );
+        assert_eq!(
+            layout(cx),
+            windowed,
+            "the Shear window keeps its size, mode, and layout while the video is full screen"
+        );
+
+        // Scrubbing the bar drives the same seeks as the main ruler.
+        let mut bar = bar_cx(cx);
+        assert!(bar.debug_bounds("player-bar").is_some());
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        let at = |frac: f32| point(track.left() + track.size.width * frac, track.center().y);
+        bar.simulate_mouse_down(at(0.25), MouseButton::Left, Default::default());
+        assert!(app.read_with(&bar, |a, _| matches!(
+            a.drag_mode,
+            Some(TimelineDrag::Scrub(_))
+        )));
+        bar.simulate_mouse_move(at(0.5), Some(MouseButton::Left), Default::default());
+        bar.simulate_mouse_move(at(0.75), Some(MouseButton::Left), Default::default());
+        bar.simulate_mouse_up(at(0.75), MouseButton::Left, Default::default());
+        bar.run_until_parked();
+        let (playhead, duration, drag) =
+            app.read_with(&bar, |a, _| (a.playhead_sec, a.duration_sec, a.drag_mode));
+        assert!(
+            (playhead / duration - 0.75).abs() < 0.02,
+            "the bar must scrub to 75%, got {:.3}",
+            playhead / duration
+        );
+        assert!(drag.is_none(), "releasing the bar ends the scrub");
+
+        // Shortcuts work in the bar window after it was clicked.
+        let frame =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.current_frame_index());
+        let before = frame(&bar);
+        bar.simulate_keystrokes("right");
+        assert!(frame(&bar) > before, "frame step works from the bar");
+
+        // Mouse idle hides the bar, mouse movement brings it back, and keys still work hidden.
+        app.update(cx, |a, cx| {
+            // Auto-hide applies only while playing and with the pointer off the bar.
+            a.is_paused = false;
+            let full_screen = a.full_screen.as_mut().unwrap();
+            full_screen.bar_hovered = false;
+            full_screen.last_activity -= PLAYER_BAR_IDLE * 2;
+            a.poll_full_screen(cx);
+        });
+        bar.run_until_parked();
+        assert!(
+            bar.debug_bounds("player-bar").is_none(),
+            "idle hides the bar"
+        );
+        bar.simulate_mouse_move(at(0.5), None, Default::default());
+        bar.run_until_parked();
+        assert!(
+            bar.debug_bounds("player-bar").is_some(),
+            "moving the mouse shows it"
+        );
+        app.update(cx, |a, cx| {
+            // Auto-hide applies only while playing and with the pointer off the bar.
+            a.is_paused = false;
+            let full_screen = a.full_screen.as_mut().unwrap();
+            full_screen.bar_hovered = false;
+            full_screen.last_activity -= PLAYER_BAR_IDLE * 2;
+            a.poll_full_screen(cx);
+        });
+        bar.run_until_parked();
+        bar.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "Escape in the hidden bar leaves full screen"
+        );
+        assert_eq!(windows(cx), main_only, "leaving full screen closes the bar");
+        assert_eq!(layout(cx), windowed);
+
+        // The native popup's keys and clicks map onto the same actions.
+        for (enter, exit) in [
+            ("f", FullScreenInput::plain_key(0x1B)),
+            ("f11", FullScreenInput::plain_key(0x46)),
+        ] {
+            cx.simulate_keystrokes(enter);
+            cx.run_until_parked();
+            assert!(is_full_screen(cx), "{enter} enters full screen");
+            let before = app.read_with(cx, |a, _| a.current_frame_index());
+            app.update(cx, |a, cx| {
+                a.apply_full_screen_input(FullScreenInput::plain_key(0x27), cx)
+            });
+            assert!(app.read_with(cx, |a, _| a.current_frame_index()) > before);
+            app.update(cx, |a, cx| a.apply_full_screen_input(exit, cx));
+            cx.run_until_parked();
+            assert!(
+                !is_full_screen(cx),
+                "{exit:?} from the popup leaves full screen"
+            );
+        }
+
+        let stage = cx.debug_bounds("video-stage").unwrap().center();
+        let double_click = |cx: &mut gpui::VisualTestContext| {
+            for click_count in [1, 2] {
+                cx.simulate_event(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: stage,
+                    modifiers: gpui::Modifiers::default(),
+                    click_count,
+                    first_mouse: false,
+                });
+                cx.simulate_event(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: stage,
+                    modifiers: gpui::Modifiers::default(),
+                    click_count,
+                });
+            }
+            cx.run_until_parked();
+        };
+        double_click(cx);
+        assert!(
+            is_full_screen(cx),
+            "double-clicking the stage enters full screen"
+        );
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::Clicked, cx);
+            a.apply_full_screen_input(FullScreenInput::DoubleClicked, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "double-clicking the popup leaves full screen"
+        );
+
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "Escape in the Shear window leaves full screen too"
+        );
+
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        app.update(cx, |a, cx| {
+            a.reset_document();
+            a.poll_full_screen(cx);
+        });
+        cx.run_until_parked();
+        assert!(!is_full_screen(cx), "unloading the file closes full screen");
+        assert_eq!(windows(cx), main_only);
+
+        app.update(cx, |a, cx| {
+            a.current_path = Some(PathBuf::from("clip.mp4"));
+            a.media = Some(Arc::new(vfr_fixture()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(is_full_screen(cx));
+        assert!(app.update_in(cx, |a, window, cx| a.should_close_window(window, cx)));
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "closing Shear leaves full screen first"
+        );
+        assert_eq!(
+            windows(cx),
+            main_only,
+            "and the bar window does not outlive it"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio = make_audio_only_fixture(&dir.path().join("song.flac"));
+        app.update(cx, |a, cx| {
+            a.current_path = Some(audio.path.clone());
+            a.media = Some(Arc::new(audio));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        // The button keeps its place in the transport but is disabled for audio.
+        let button = cx.debug_bounds("btn-full-screen").unwrap().center();
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "audio has no video to show full screen"
+        );
+    }
+
+    #[gpui::test]
+    fn full_screen_bar_close_space_unload_and_lost_focus_take_the_real_paths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| {
+            a.test_video_surface = Some(TestVideoSurface::default())
+        });
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+        let main_only = cx.windows().len();
+        let is_full_screen =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.full_screen.is_some());
+        let enter = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("f");
+            cx.run_until_parked();
+            let bar = app
+                .read_with(cx, |a, _| a.full_screen.as_ref().and_then(|f| f.bar))
+                .expect("full screen opens the player bar");
+            gpui::VisualTestContext::from_window(bar.into(), cx)
+        };
+
+        // Closing the bar window (Alt+F4) leaves full screen instead of orphaning it.
+        let mut bar = enter(cx);
+        assert!(!bar.simulate_close(), "the bar refuses to close on its own");
+        cx.run_until_parked();
+        assert!(!is_full_screen(cx), "closing the bar leaves full screen");
+        assert_eq!(cx.windows().len(), main_only, "and the bar window is gone");
+
+        // Space after clicking Play toggles exactly once.
+        let mut bar = enter(cx);
+        let play = bar.debug_bounds("player-bar-play").unwrap().center();
+        let toggles =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.play_toggle_requests);
+        let before = toggles(&bar);
+        bar.simulate_click(play, Default::default());
+        assert_eq!(toggles(&bar), before + 1, "clicking Play toggles once");
+        // A real key press: GPUI activates a focused button on the key release.
+        let space = gpui::Keystroke::parse("space").unwrap();
+        bar.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        bar.simulate_event(gpui::KeyUpEvent { keystroke: space });
+        assert_eq!(
+            toggles(&bar),
+            before + 2,
+            "Space after clicking Play toggles once"
+        );
+        // With Loop or Mute focused, Space is still play/pause, once, and the focused control
+        // does not activate.
+        for (control, state) in [("player-bar-loop", 0usize), ("player-bar-mute", 1)] {
+            let at = bar.debug_bounds(control).unwrap().center();
+            bar.simulate_click(at, Default::default());
+            bar.run_until_parked();
+            let before = (
+                toggles(&bar),
+                app.read_with(&bar, |a, _| (a.audition_loop, a.muted)),
+            );
+            let space = gpui::Keystroke::parse("space").unwrap();
+            bar.simulate_event(KeyDownEvent {
+                keystroke: space.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            bar.simulate_event(gpui::KeyUpEvent { keystroke: space });
+            bar.run_until_parked();
+            assert_eq!(
+                toggles(&bar),
+                before.0 + 1,
+                "Space with {control} focused plays once"
+            );
+            let after = app.read_with(&bar, |a, _| (a.audition_loop, a.muted));
+            assert_eq!(after, before.1, "{control} did not activate on Space");
+            let _ = state;
+        }
+        bar.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!is_full_screen(cx));
+
+        // Losing activation mid-scrub (Alt+Tab) ends the scrub.
+        let mut bar = enter(cx);
+        bar.update(|window, _| window.activate_window());
+        bar.run_until_parked();
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        bar.simulate_mouse_down(track.center(), MouseButton::Left, Default::default());
+        assert!(app.read_with(&bar, |a, _| matches!(
+            a.drag_mode,
+            Some(TimelineDrag::Scrub(_))
+        )));
+        bar.deactivate_window();
+        assert!(
+            app.read_with(&bar, |a, _| a.drag_mode.is_none()),
+            "losing activation ends the scrub"
+        );
+        assert!(is_full_screen(cx), "and leaves full screen alone");
+
+        // The overwrite flow's source release leaves full screen, and the bar follows.
+        app.update(cx, |a, cx| {
+            a.release_open_source_handles();
+            // The app's poll tick closes a bar whose full screen ended without a `cx`.
+            a.poll_full_screen(cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            !is_full_screen(cx),
+            "releasing the source for an overwrite leaves full screen"
+        );
+        assert_eq!(cx.windows().len(), main_only);
+    }
+
+    #[gpui::test]
+    fn full_screen_restore_failure_blocks_unload_and_overwrite_and_keeps_the_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| {
+            a.test_video_surface = Some(TestVideoSurface::default())
+        });
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+        let in_popup = |cx: &gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                a.test_video_surface.as_ref().unwrap().in_popup.get()
+            })
+        };
+        let set_restore_fails = |cx: &mut gpui::VisualTestContext, fails: bool| {
+            app.update(cx, |a, _| {
+                a.test_video_surface
+                    .as_ref()
+                    .unwrap()
+                    .fail_restore
+                    .set(fails);
+            });
+        };
+        let bar_shows_error = |cx: &mut gpui::VisualTestContext| {
+            let bar = app
+                .read_with(cx, |a, _| a.full_screen.as_ref().and_then(|f| f.bar))
+                .unwrap();
+            let mut bar = gpui::VisualTestContext::from_window(bar.into(), cx);
+            bar.run_until_parked();
+            bar.debug_bounds("player-bar").is_some()
+                && bar.debug_bounds("player-bar-error").is_some()
+        };
+
+        // Closing the preview must not unload the video while it is stuck in the popup.
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(in_popup(cx));
+        set_restore_fails(cx, true);
+        let path = app.read_with(cx, |a, _| a.current_path.clone());
+        app.update(cx, |a, cx| {
+            a.close_preview();
+            a.poll_full_screen(cx);
+            a.poll_full_screen(cx);
+        });
+        cx.run_until_parked();
+        assert!(in_popup(cx), "the video stays visible in the popup");
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+        assert_eq!(
+            app.read_with(cx, |a, _| a.current_path.clone()),
+            path,
+            "the preview is not unloaded"
+        );
+        assert!(app.read_with(cx, |a, _| a.status.is_error
+            && a.status.line.starts_with("Could not leave full screen")));
+        assert!(bar_shows_error(cx), "the bar keeps showing the error");
+
+        // The overwrite flow refuses to release the source, and the error stays.
+        let (tx, _cancel) = app.update(cx, |a, _| simulate_export(a, true));
+        let released = request_source_release(&tx);
+        app.update(cx, |a, _| {
+            a.poll_actors();
+        });
+        assert!(
+            !released.try_recv().unwrap(),
+            "the overwrite does not get the source while the video is stuck"
+        );
+        assert!(in_popup(cx));
+        assert_eq!(app.read_with(cx, |a, _| a.current_path.clone()), path);
+        assert!(
+            bar_shows_error(cx),
+            "no later status replaces the bar's error"
+        );
+
+        // Once the video can move back, Escape leaves normally and the error goes with it.
+        set_restore_fails(cx, false);
+        let bar = app
+            .read_with(cx, |a, _| a.full_screen.as_ref().and_then(|f| f.bar))
+            .unwrap();
+        let mut bar = gpui::VisualTestContext::from_window(bar.into(), cx);
+        bar.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!in_popup(cx));
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+    }
+
+    #[gpui::test]
+    fn full_screen_refuses_without_a_video_host(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(
+            app.read_with(cx, |a, _| a.full_screen.is_none()),
+            "no host (no native window) means no full screen"
+        );
+        assert!(app.read_with(cx, |a, _| a.status.is_error));
+    }
+
+    /// An editor in full screen over `vfr_fixture` with a real edit: in at frame 60, out at
+    /// frame 300, one pin at frame 120.
+    fn full_screen_editor_with_edit(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<ShearApp>, &mut gpui::VisualTestContext) {
+        let (app, cx) = test_editor(cx);
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        app.update(cx, |a, cx| {
+            a.test_video_surface = Some(TestVideoSurface::default());
+            let media = Arc::new(vfr_fixture());
+            a.undo_stack = Some(UndoStack::new(
+                EditSnapshot::initial_for_media(&media.index),
+                64,
+            ));
+            a.media = Some(media);
+            a.export_mode = ExportMode::Lossless;
+            a.apply_trim(TrimInput::Key("i", FrameIndex(60)));
+            a.apply_trim(TrimInput::Key("o", FrameIndex(300)));
+            a.seek_to_frame(FrameIndex(120));
+            a.toggle_pin_at_playhead();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+        (app, cx)
+    }
+
+    fn bar_context(
+        app: &gpui::Entity<ShearApp>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> gpui::VisualTestContext {
+        let bar = app
+            .read_with(cx, |a, _| a.full_screen.as_ref().and_then(|f| f.bar))
+            .expect("full screen opens the player bar");
+        gpui::VisualTestContext::from_window(bar.into(), cx)
+    }
+
+    #[gpui::test]
+    fn player_bar_marks_the_real_edit_and_keyframe_ticks_follow_snap(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let track = (0.0_f32, 1000.0_f32);
+        let marks = |cx: &gpui::VisualTestContext| {
+            app.read_with(cx, |a, cx| {
+                let data =
+                    a.seek_track_data(TimelinePalette::from_theme(Theme::of(cx)), false, 1000.0);
+                crate::timeline::compute_seek_track_marks(&data, track)
+            })
+        };
+        let x_of_frame = |cx: &gpui::VisualTestContext, frame: usize| {
+            app.read_with(cx, |a, _| {
+                let m = a.media.as_ref().unwrap();
+                (m.index.boundary_timeline_sec(FrameIndex(frame)) / a.duration_sec) as f32 * 1000.0
+            })
+        };
+        let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+
+        let m = marks(cx);
+        // The in and out the trim keys produced, read back from the edit itself.
+        let (in_frame, out_frame) = app.read_with(cx, |a, _| {
+            let snap = a.effective_snapshot().unwrap();
+            assert_eq!(snap.segments.len(), 1);
+            (snap.segments[0].start.0, snap.segments[0].end.0)
+        });
+        assert!((59..=61).contains(&in_frame) && (299..=301).contains(&out_frame));
+        let (in_x, out_x, pin_x) = (
+            x_of_frame(cx, in_frame),
+            x_of_frame(cx, out_frame),
+            x_of_frame(cx, 120),
+        );
+        assert_eq!(m.kept.len(), 1, "one kept range: {:?}", m.kept);
+        assert!(close(m.kept[0].0, in_x) && close(m.kept[0].0 + m.kept[0].1, out_x));
+        let edges: Vec<f32> = m.edges.iter().map(|&(x, _)| x).collect();
+        assert!(
+            edges.iter().any(|&x| close(x, in_x)),
+            "in point {in_x} in {edges:?}"
+        );
+        assert!(
+            edges.iter().any(|&x| close(x, out_x)),
+            "out point {out_x} in {edges:?}"
+        );
+        assert_eq!(m.pins.len(), 1);
+        assert!(close(m.pins[0], pin_x));
+        assert!(
+            m.keyframes.is_empty(),
+            "no keyframe ticks while snapping is off"
+        );
+
+        app.update(cx, |a, _| a.snap_to_keyframes = true);
+        let snapped = marks(cx);
+        assert!(
+            !snapped.keyframes.is_empty(),
+            "snap on in a lossless edit shows keyframe ticks"
+        );
+        assert!(
+            snapped
+                .keyframes
+                .iter()
+                .any(|&(x, _)| close(x, x_of_frame(cx, 180)))
+        );
+        app.update(cx, |a, _| a.export_mode = ExportMode::Transcode);
+        assert!(
+            marks(cx).keyframes.is_empty(),
+            "re-encoding ignores keyframes"
+        );
+        app.update(cx, |a, _| a.export_mode = ExportMode::Lossless);
+
+        // Splitting gives two kept ranges, each with its own in and out.
+        app.update(cx, |a, cx| {
+            a.seek_to_frame(FrameIndex(200));
+            a.split_at_playhead();
+            cx.notify();
+        });
+        let split = marks(cx);
+        assert_eq!(split.kept.len(), 2, "two kept blocks: {:?}", split.kept);
+        assert_eq!(split.edges.len(), 4, "an in and an out per block");
+        app.update(cx, |a, cx| {
+            a.undo();
+            cx.notify();
+        });
+
+        // Hovering thickens the rail from 6 to 12 px.
+        let hovered = app.read_with(cx, |a, cx| {
+            let data = a.seek_track_data(TimelinePalette::from_theme(Theme::of(cx)), true, 1000.0);
+            crate::timeline::compute_seek_track_marks(&data, track).rail_h
+        });
+        assert_eq!((m.rail_h, hovered), (6.0, 12.0));
+
+        // An undo from the app window shows on the bar at once.
+        app.update(cx, |a, cx| {
+            a.undo();
+            cx.notify();
+        });
+        assert!(
+            marks(cx).pins.is_empty(),
+            "undoing the pin removes its mark"
+        );
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+    }
+
+    #[gpui::test]
+    fn edit_keys_do_nothing_in_full_screen(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let before = app.read_with(cx, |a, _| a.effective_snapshot());
+        let mut bar = bar_context(&app, cx);
+        for key in [
+            "i",
+            "o",
+            "s",
+            "a",
+            "m",
+            "[",
+            "]",
+            "delete",
+            "backspace",
+            "ctrl-z",
+            "ctrl-y",
+        ] {
+            bar.simulate_keystrokes(key);
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(
+                app.read_with(cx, |a, _| a.effective_snapshot()),
+                before,
+                "{key} must not edit in full screen"
+            );
+            assert!(
+                app.read_with(cx, |a, _| a.full_screen.is_some()),
+                "{key} must not leave full screen"
+            );
+        }
+        let frame = app.read_with(cx, |a, _| a.current_frame_index());
+        cx.simulate_keystrokes("right");
+        assert!(
+            app.read_with(cx, |a, _| a.current_frame_index()) > frame,
+            "arrows still step"
+        );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            app.read_with(cx, |a, _| a.full_screen.is_none()),
+            "Esc still exits"
+        );
+    }
+
+    #[gpui::test]
+    fn player_bar_hides_only_while_playing(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let idle = |cx: &mut gpui::VisualTestContext, paused: bool, hovered: bool| {
+            app.update(cx, |a, cx| {
+                a.is_paused = paused;
+                let full_screen = a.full_screen.as_mut().unwrap();
+                full_screen.bar_hovered = hovered;
+                full_screen.last_activity -= PLAYER_BAR_IDLE * 3;
+                a.poll_full_screen(cx);
+            });
+        };
+        let shown = |bar: &mut gpui::VisualTestContext| {
+            bar.run_until_parked();
+            bar.debug_bounds("player-bar").is_some()
+        };
+        idle(cx, true, false);
+        assert!(shown(&mut bar), "paused: the bar never hides");
+        idle(cx, false, true);
+        assert!(
+            shown(&mut bar),
+            "playing with the pointer on the bar: it stays"
+        );
+        idle(cx, false, false);
+        assert!(!shown(&mut bar), "playing and idle: it hides");
+        app.update(cx, |a, cx| {
+            a.is_paused = true;
+            a.poll_full_screen(cx);
+        });
+        assert!(shown(&mut bar), "pausing brings it back");
+    }
+
+    #[gpui::test]
+    fn hovering_the_seek_bar_previews_that_time(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        assert!(bar.debug_bounds("player-bar-preview").is_none());
+        let at = point(track.left() + track.size.width * 0.25, track.center().y);
+        bar.simulate_mouse_move(at, None, Default::default());
+        bar.run_until_parked();
+        assert!(bar.debug_bounds("player-bar-preview").is_some());
+        let sec = app.read_with(&bar, |a, _| a.duration_sec) * 0.25;
+        let selector: &'static str =
+            Box::leak(format!("player-bar-preview-time:{}", format_timecode(sec)).into_boxed_str());
+        assert!(
+            bar.debug_bounds(selector).is_some(),
+            "the preview shows {}",
+            format_timecode(sec)
+        );
+        let preview = bar.debug_bounds("player-bar-preview").unwrap();
+        let bar_strip = bar.debug_bounds("player-bar").unwrap();
+        assert!(
+            preview.bottom() <= bar_strip.top(),
+            "the preview sits above the bar"
+        );
+        assert!(
+            (preview.center().x - at.x).abs() < px(1.0),
+            "and follows the pointer"
+        );
+        let bar_w = bar.debug_bounds("player-bar").unwrap().size.width;
+        assert!(
+            (preview.size.width / bar_w - 0.16).abs() < 0.005,
+            "the thumbnail is 16% of the screen wide"
+        );
+
+        // Moving onto the video (the popup) clears the preview and the bar's hover, even when the
+        // bar never hears the pointer leave through its click-through band.
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::MouseMoved(Instant::now()), cx)
+        });
+        bar.run_until_parked();
+        assert!(bar.debug_bounds("player-bar-preview").is_none());
+        assert!(app.read_with(cx, |a, _| !a.full_screen.as_ref().unwrap().bar_hovered));
+    }
+
+    #[gpui::test]
+    fn edit_keys_cannot_reach_a_focused_segment_grip_in_full_screen(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        app.update(cx, |a, cx| {
+            a.test_video_surface = Some(TestVideoSurface::default());
+            let media = Arc::new(vfr_fixture());
+            a.undo_stack = Some(UndoStack::new(
+                EditSnapshot::initial_for_media(&media.index),
+                64,
+            ));
+            a.media = Some(media);
+            a.seek_to_frame(FrameIndex(200));
+            a.split_at_playhead();
+            a.set_inspector_open(true);
+            a.inspector.select_tab(InspectorTab::Segments);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let root_focused = |cx: &mut gpui::VisualTestContext| {
+            let root = app.read_with(cx, |a, _| a.focus_handle.clone());
+            cx.update(|window, _| root.is_focused(window))
+        };
+        // Tab to the second segment's grip: with the first segment active, only that grip
+        // answers Alt+Up, so the reorder shows when focus has reached it.
+        assert!(cx.debug_bounds("seg-grip-1").is_some());
+        app.update(cx, |a, _| a.select_segment(0));
+        let original = app.read_with(cx, |a, _| a.effective_snapshot());
+        let mut reached = false;
+        for _ in 0..80 {
+            cx.simulate_keystrokes("tab");
+            cx.simulate_keystrokes("alt-up");
+            cx.run_until_parked();
+            if app.read_with(cx, |a, _| a.effective_snapshot()) != original {
+                reached = true;
+                cx.simulate_keystrokes("ctrl-z");
+                cx.run_until_parked();
+                break;
+            }
+        }
+        assert!(reached, "Tab must reach the segment grip");
+        assert_eq!(app.read_with(cx, |a, _| a.effective_snapshot()), original);
+        assert!(!root_focused(cx), "the grip, a child, holds focus");
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+        assert!(
+            !root_focused(cx),
+            "the grip still holds focus in full screen"
+        );
+
+        let before = app.read_with(cx, |a, _| a.effective_snapshot());
+        for key in [
+            "alt-up", "alt-down", "i", "o", "s", "a", "m", "delete", "ctrl-z", "ctrl-y",
+        ] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(
+                app.read_with(cx, |a, _| a.effective_snapshot()),
+                before,
+                "{key} must not edit through a focused child in full screen"
+            );
+            assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+        }
+        let frame = app.read_with(cx, |a, _| a.current_frame_index());
+        cx.simulate_keystrokes("right");
+        assert!(app.read_with(cx, |a, _| a.current_frame_index()) > frame);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+    }
+
+    #[gpui::test]
+    fn a_stale_popup_move_cannot_clear_a_newer_bar_hover(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        let stale = Instant::now();
+        std::thread::sleep(Duration::from_millis(5));
+        bar.simulate_mouse_move(track.center(), None, Default::default());
+        bar.run_until_parked();
+        let hovered = |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.seek_hover_x());
+        assert!(hovered(&bar).is_some());
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::MouseMoved(stale), cx)
+        });
+        assert!(
+            hovered(&bar).is_some(),
+            "a move queued before the hover leaves it on"
+        );
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::MouseMoved(Instant::now()), cx)
+        });
+        assert!(hovered(&bar).is_none(), "a newer move clears it");
+    }
+
+    #[gpui::test]
+    fn an_unanswered_hover_thumbnail_is_asked_for_again(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        let requests =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.preview_thumb_requests);
+        let before = requests(&bar);
+        bar.simulate_mouse_move(track.center(), None, Default::default());
+        bar.run_until_parked();
+        assert_eq!(requests(&bar), before + 1, "hovering asks for the tile");
+        app.update(cx, |a, cx| a.poll_full_screen(cx));
+        assert_eq!(
+            requests(cx),
+            before + 1,
+            "no flood while the request is fresh"
+        );
+        app.update(cx, |a, cx| {
+            let full_screen = a.full_screen.as_mut().unwrap();
+            let (key, at) = full_screen.preview_request.unwrap();
+            full_screen.preview_request = Some((key, at - PREVIEW_REQUEST_RETRY * 2));
+            a.poll_full_screen(cx);
+        });
+        assert_eq!(
+            requests(cx),
+            before + 2,
+            "a dropped request for the same tile is retried"
+        );
+    }
+
+    #[gpui::test]
+    fn a_portrait_preview_keeps_the_source_aspect(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        app.update(cx, |a, cx| {
+            let mut media = (**a.media.as_ref().unwrap()).clone();
+            media.video_width = 1080;
+            media.video_height = 1920;
+            a.media = Some(Arc::new(media));
+            cx.notify();
+        });
+        let mut bar = bar_context(&app, cx);
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        bar.simulate_mouse_move(track.center(), None, Default::default());
+        bar.run_until_parked();
+        let frame = bar
+            .debug_bounds("player-bar-preview-frame")
+            .expect("the preview frame renders");
+        let aspect = f32::from(frame.size.width) / f32::from(frame.size.height);
+        assert!(
+            (aspect - 1080.0 / 1920.0).abs() < 0.02,
+            "the drawn frame is portrait 9:16, got {aspect:.3}"
+        );
+    }
+
+    #[gpui::test]
+    fn full_screen_controls_run_the_app_window_actions_and_share_their_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let click = |bar: &mut gpui::VisualTestContext, sel: &'static str| {
+            let at = bar
+                .debug_bounds(sel)
+                .unwrap_or_else(|| panic!("{sel}"))
+                .center();
+            bar.simulate_click(at, Default::default());
+            bar.run_until_parked();
+        };
+        let shows = |bar: &mut gpui::VisualTestContext, sel: String| {
+            let sel: &'static str = Box::leak(sel.into_boxed_str());
+            bar.debug_bounds(sel).is_some()
+        };
+
+        // Loop: the bar's button flips the editor's loop, and the bar shows the editor's state.
+        assert!(!app.read_with(&bar, |a, _| a.audition_loop));
+        click(&mut bar, "player-bar-loop");
+        assert!(app.read_with(&bar, |a, _| a.audition_loop));
+        assert!(shows(&mut bar, "player-bar-loop:on".into()));
+        app.update(cx, |a, cx| {
+            a.toggle_audition_loop();
+            cx.notify();
+        });
+        bar.run_until_parked();
+        assert!(
+            shows(&mut bar, "player-bar-loop:off".into()),
+            "and follows the app window"
+        );
+
+        // Speed: click cycles, right-click resets, like the deck's control.
+        let next = PlaybackSpeed::Normal.cycle_next();
+        click(&mut bar, "player-bar-speed:1x");
+        assert_eq!(app.read_with(&bar, |a, _| a.playback_speed), next);
+        assert!(shows(
+            &mut bar,
+            format!("player-bar-speed:{}", next.label())
+        ));
+        let speed = bar
+            .debug_bounds(Box::leak(
+                format!("player-bar-speed:{}", next.label()).into_boxed_str(),
+            ))
+            .unwrap()
+            .center();
+        bar.simulate_mouse_down(speed, MouseButton::Right, Default::default());
+        bar.simulate_mouse_up(speed, MouseButton::Right, Default::default());
+        assert_eq!(
+            app.read_with(&bar, |a, _| a.playback_speed),
+            PlaybackSpeed::Normal
+        );
+
+        // Mute and volume.
+        click(&mut bar, "player-bar-mute");
+        assert!(app.read_with(&bar, |a, _| a.muted));
+        assert!(shows(&mut bar, "player-bar-mute:on".into()));
+        click(&mut bar, "player-bar-mute");
+        assert!(!app.read_with(&bar, |a, _| a.muted));
+        let volume = bar.debug_bounds("player-bar-volume").unwrap();
+        let at = point(volume.left() + volume.size.width * 0.25, volume.center().y);
+        bar.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        bar.simulate_mouse_up(at, MouseButton::Left, Default::default());
+        bar.run_until_parked();
+        let vol = app.read_with(&bar, |a, _| a.volume);
+        assert!(
+            (vol - 0.25).abs() < 0.05,
+            "volume follows the bar's slider, got {vol}"
+        );
+        assert!(app.read_with(&bar, |a, _| a.drag_mode.is_none()));
+
+        // Seeks: the same jumps the deck's buttons make.
+        app.update(cx, |a, _| a.seek_to_seconds(6.0));
+        click(&mut bar, "player-bar-back-5s");
+        assert!((app.read_with(&bar, |a, _| a.playhead_sec) - 1.0).abs() < 1e-6);
+        click(&mut bar, "player-bar-fwd-5s");
+        assert!((app.read_with(&bar, |a, _| a.playhead_sec) - 6.0).abs() < 1e-6);
+        let expected_next = app.update(cx, |a, _| {
+            a.jump_to_adjacent_nav(true);
+            let after = a.playhead_sec;
+            a.seek_to_seconds(6.0);
+            after
+        });
+        click(&mut bar, "player-bar-next-stop");
+        assert_eq!(app.read_with(&bar, |a, _| a.playhead_sec), expected_next);
+
+        // Preview export.
+        click(&mut bar, "player-bar-preview-export");
+        assert!(app.read_with(&bar, |a, _| a.preview_mode.is_some()));
+        click(&mut bar, "player-bar-preview-export");
+        assert!(app.read_with(&bar, |a, _| a.preview_mode.is_none()));
+
+        // The same state reads back in the app window after exit.
+        click(&mut bar, "player-bar-loop");
+        click(&mut bar, "player-bar-exit");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+        assert!(app.read_with(cx, |a, _| a.audition_loop));
+    }
+
+    #[gpui::test]
+    fn full_screen_transport_is_centered_in_its_row(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let strip = bar.debug_bounds("player-bar").unwrap();
+        let controls = bar.debug_bounds("player-bar-controls").unwrap();
+        let track = bar.debug_bounds("player-bar-track").unwrap();
+        assert!(
+            (controls.center().x - strip.center().x).abs() <= px(1.0),
+            "controls {controls:?} centered in {strip:?}"
+        );
+        assert!(
+            controls.bottom() <= track.top(),
+            "controls sit above the seek row"
+        );
+        assert!(
+            track.size.width >= strip.size.width - px(41.0),
+            "the seek row is full width"
+        );
+    }
+
+    #[test]
+    fn full_screen_whitelist_is_the_playback_shortcuts_only() {
+        use PlayerKey as K;
+        let cases = [
+            ((false, false, false, "escape"), Some(K::Exit)),
+            ((false, false, false, "f11"), Some(K::Exit)),
+            ((false, false, false, "space"), Some(K::TogglePlay)),
+            ((false, false, false, ","), Some(K::StepBack)),
+            ((false, false, false, "right"), Some(K::StepForward)),
+            ((false, false, true, "left"), Some(K::JumpBack)),
+            ((false, true, false, "right"), Some(K::NextStop)),
+            ((false, false, false, "j"), Some(K::ShuttleReverse)),
+            ((false, false, false, "k"), Some(K::ShuttleStop)),
+            ((false, false, false, "l"), Some(K::ShuttleForward)),
+            ((false, false, false, "\\"), Some(K::ToggleLoop)),
+            ((false, false, false, "p"), Some(K::PreviewExport)),
+            ((false, true, false, ","), Some(K::Slower)),
+            ((false, false, false, ">"), Some(K::Faster)),
+            ((false, true, false, "up"), Some(K::VolumeUp)),
+            ((false, true, false, "down"), Some(K::VolumeDown)),
+            ((false, false, false, "i"), None),
+            ((false, false, false, "o"), None),
+            ((false, false, false, "s"), None),
+            ((false, false, false, "m"), None),
+            ((false, false, true, "up"), None),
+            ((true, false, false, "z"), None),
+            ((false, false, false, "pagedown"), None),
+            ((false, false, false, "g"), None),
+        ];
+        for ((ctrl, shift, alt, key), expected) in cases {
+            assert_eq!(
+                player_key(ctrl, shift, alt, key),
+                expected,
+                "{ctrl} {shift} {alt} {key}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_full_screen_button_sits_in_the_transport_not_the_titlebar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_app, cx) = test_editor(cx);
+        for sz in [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))] {
+            cx.simulate_resize(sz);
+            cx.run_until_parked();
+            let button = cx.debug_bounds("btn-full-screen").unwrap();
+            let center = cx.debug_bounds("deck-center-zone").unwrap();
+            let speed = cx.debug_bounds("btn-playback-speed").unwrap();
+            assert!(
+                button.top() > px(Theme::TITLEBAR_HEIGHT),
+                "{sz:?}: not in the titlebar"
+            );
+            assert!(
+                button.left() >= speed.right() && button.right() <= center.right() + px(0.5),
+                "{sz:?}: right after the speed control, inside the cluster"
+            );
+            for other in ["deck-left-zone", "deck-right-zone"] {
+                let zone = cx.debug_bounds(other).unwrap();
+                assert!(!button.intersects(&zone), "{sz:?}: overlaps {other}");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn full_screen_control_row_degrades_without_overlap(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        for width in [960.0_f32, 1100.0, 1280.0, 1920.0] {
+            let height = bar.update(|window, _| window.viewport_size().height);
+            bar.simulate_resize(size(px(width), height));
+            bar.run_until_parked();
+            let strip = bar.debug_bounds("player-bar").unwrap();
+            let time = bar.debug_bounds("player-bar-time").unwrap();
+            let controls = bar.debug_bounds("player-bar-controls").unwrap();
+            let mute = bar.debug_bounds("player-bar-mute").unwrap();
+            assert!(
+                time.right() <= controls.left(),
+                "{width}: time {time:?} overlaps controls {controls:?}"
+            );
+            assert!(
+                controls.right() <= mute.left(),
+                "{width}: controls {controls:?} overlap mute {mute:?}"
+            );
+            assert!(
+                (controls.center().x - strip.center().x).abs() <= px(1.0),
+                "{width}: controls stay centered"
+            );
+            let fit = crate::player_bar::control_row_fit(width);
+            let slider = bar.debug_bounds("player-bar-volume");
+            assert_eq!(
+                slider.is_some(),
+                fit.show_volume_slider,
+                "{width}: slider tier"
+            );
+            if let Some(slider) = slider {
+                assert!(controls.right() <= slider.left() && slider.right() <= strip.right());
+            }
+        }
+        let fit = |w| crate::player_bar::control_row_fit(w);
+        assert!(fit(1920.0).show_duration && fit(1920.0).show_volume_slider);
+        assert!(!fit(960.0).show_duration, "960 drops the duration first");
+        assert!(fit(1280.0).time_size >= fit(700.0).time_size);
+    }
+
+    #[gpui::test]
+    fn leaving_full_screen_mid_volume_drag_ends_the_drag(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let mut bar = bar_context(&app, cx);
+        let volume = bar.debug_bounds("player-bar-volume").unwrap();
+        bar.simulate_mouse_down(volume.center(), MouseButton::Left, Default::default());
+        assert!(app.read_with(&bar, |a, _| matches!(
+            a.drag_mode,
+            Some(TimelineDrag::Volume { .. })
+        )));
+        bar.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+        assert!(
+            app.read_with(cx, |a, _| a.drag_mode.is_none()),
+            "the volume drag ends with full screen"
+        );
     }
 }

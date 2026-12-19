@@ -1,28 +1,137 @@
 #[cfg(not(windows))]
 use crate::PlatformError;
 
+impl FullScreenInput {
+    /// A key pressed with no modifiers.
+    #[must_use]
+    pub const fn plain_key(vk: u16) -> Self {
+        Self::Key {
+            vk,
+            ctrl: false,
+            shift: false,
+            alt: false,
+        }
+    }
+}
+
+/// Non-client space around a window's client area, in physical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// The window rect `(x, y, width, height)` whose client area is `client_h` tall and spans the
+/// monitor `(left, top, right, bottom)` flush with its bottom edge, given the window's insets.
+#[must_use]
+pub fn bottom_docked_window_rect(
+    (left, _top, right, bottom): (i32, i32, i32, i32),
+    client_h: i32,
+    insets: FrameInsets,
+) -> (i32, i32, i32, i32) {
+    let client_top = bottom - client_h;
+    (
+        left - insets.left,
+        client_top - insets.top,
+        (right - left) + insets.left + insets.right,
+        client_h + insets.top + insets.bottom,
+    )
+}
+
+/// A length in logical pixels at `dpi`, rounded to physical pixels.
+#[must_use]
+pub fn physical_px(logical: f32, dpi: u32) -> i32 {
+    (logical * dpi.max(96) as f32 / 96.0).round() as i32
+}
+
+/// Whether a point at screen `y` lies in the click-through band: above the bottom `strip_px` of
+/// a client area ending at `client_bottom`. Docking uses the same client bottom.
+#[must_use]
+pub fn in_click_through_band(y: i32, client_bottom: i32, strip_px: i32) -> bool {
+    y < client_bottom - strip_px
+}
+
+/// The rect to move a window to so its client is docked, or `None` when it already is.
+#[must_use]
+pub fn redock_rect(
+    current: (i32, i32, i32, i32),
+    monitor: (i32, i32, i32, i32),
+    client_h: i32,
+    insets: FrameInsets,
+) -> Option<(i32, i32, i32, i32)> {
+    let docked = bottom_docked_window_rect(monitor, client_h, insets);
+    (docked != current).then_some(docked)
+}
+
+/// Input the full screen video popup received. The app polls these, since the popup is a
+/// native window outside GPUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullScreenInput {
+    /// A Win32 virtual-key code and the modifiers held with it.
+    Key {
+        vk: u16,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
+    /// The pointer moved over the video, stamped when the popup received it so a stale move
+    /// drained late cannot undo something newer.
+    MouseMoved(std::time::Instant),
+    Clicked,
+    DoubleClicked,
+    CloseRequested,
+}
+
 #[cfg(windows)]
 mod win_impl {
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::sync::Once;
 
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BLACK_BRUSH, ClientToScreen, GetMonitorInfoW, GetStockObject, HBRUSH,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, IsZoomed, RegisterClassW, SW_HIDE,
-        SW_MAXIMIZE, SW_NORMAL, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-        ShowWindowAsync, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_DISABLED, WS_VISIBLE,
+        CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GWLP_HWNDPARENT,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowRect, HTTRANSPARENT,
+        HWND_NOTOPMOST, IsWindow, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetParent, SetWindowLongPtrW,
+        SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSKEYDOWN,
+        WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
+        WS_POPUP, WS_VISIBLE,
     };
     use windows::core::PCWSTR;
 
+    use super::FullScreenInput;
     use crate::PlatformError;
 
+    thread_local! {
+        // The popup lives on the UI thread, so its window procedure and the app share this queue.
+        static POPUP_INPUT: RefCell<Vec<FullScreenInput>> = const { RefCell::new(Vec::new()) };
+        // Windows sends a mouse move with an unchanged position whenever a window appears or
+        // disappears under the cursor. Only a real move counts as activity.
+        static LAST_MOUSE_POS: Cell<isize> = const { Cell::new(-1) };
+    }
+
     static REGISTER_CLASS: Once = Once::new();
+    static REGISTER_POPUP_CLASS: Once = Once::new();
     const CLASS_NAME: &str = "ShearChildVideoHost";
+    const POPUP_CLASS_NAME: &str = "ShearFullScreenVideo";
 
     unsafe extern "system" fn host_wnd_proc(
         hwnd: HWND,
@@ -34,6 +143,59 @@ mod win_impl {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
+    unsafe extern "system" fn popup_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let held = |vk: VIRTUAL_KEY| {
+            // SAFETY: Reads the calling thread's keyboard state.
+            unsafe { GetKeyState(i32::from(vk.0)) < 0 }
+        };
+        let input = match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => Some(FullScreenInput::Key {
+                vk: wparam.0 as u16,
+                ctrl: held(VK_CONTROL),
+                shift: held(VK_SHIFT),
+                // Bit 29 of lParam is the context code: set when Alt is down.
+                alt: (lparam.0 >> 29) & 1 == 1 || held(VK_MENU),
+            }),
+            WM_MOUSEMOVE if LAST_MOUSE_POS.replace(lparam.0) != lparam.0 => {
+                Some(FullScreenInput::MouseMoved(std::time::Instant::now()))
+            }
+            WM_LBUTTONDOWN => Some(FullScreenInput::Clicked),
+            WM_LBUTTONDBLCLK => Some(FullScreenInput::DoubleClicked),
+            WM_CLOSE => Some(FullScreenInput::CloseRequested),
+            _ => None,
+        };
+        match input {
+            // System keys still reach the default procedure, so Alt+F4 closes as before.
+            Some(input) if msg == WM_SYSKEYDOWN => {
+                POPUP_INPUT.with_borrow_mut(|queue| queue.push(input));
+                // SAFETY: Delegates the system key to DefWindowProcW.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            Some(input) => {
+                POPUP_INPUT.with_borrow_mut(|queue| {
+                    // Consecutive moves collapse into the newest one.
+                    if let (
+                        Some(FullScreenInput::MouseMoved(last)),
+                        FullScreenInput::MouseMoved(at),
+                    ) = (queue.last_mut(), input)
+                    {
+                        *last = at;
+                    } else {
+                        queue.push(input);
+                    }
+                });
+                LRESULT(0)
+            }
+            // SAFETY: Delegates standard window messages to DefWindowProcW.
+            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
     fn wide_str(s: &str) -> Vec<u16> {
         OsStr::new(s)
             .encode_wide()
@@ -42,8 +204,13 @@ mod win_impl {
     }
 
     /// Borderless Win32 child HWND hosting `libmpv` D3D11 (`vo=gpu-next`, `--wid`) over a GPUI window.
+    ///
+    /// Full screen reparents this HWND into a monitor-sized popup, so mpv keeps its window,
+    /// swapchain, and playback state while the GPUI window keeps its own size and layout.
     pub struct ChildVideoHost {
         hwnd: HWND,
+        parent: HWND,
+        popup: Cell<Option<HWND>>,
     }
 
     impl ChildVideoHost {
@@ -98,7 +265,188 @@ mod win_impl {
             }
             .map_err(|e| PlatformError::Win32(format!("CreateWindowExW(child): {e}")))?;
 
-            Ok(Self { hwnd })
+            Ok(Self {
+                hwnd,
+                parent,
+                popup: Cell::new(None),
+            })
+        }
+
+        #[must_use]
+        pub fn is_full_screen(&self) -> bool {
+            self.popup.get().is_some()
+        }
+
+        /// Moves the video into a borderless popup covering the monitor the app window is on.
+        pub fn enter_full_screen(&self) -> Result<(), PlatformError> {
+            if self.is_full_screen() {
+                return Ok(());
+            }
+            // SAFETY: Queries the monitor nearest our live parent window.
+            let rc = unsafe {
+                let monitor = MonitorFromWindow(self.parent, MONITOR_DEFAULTTONEAREST);
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    return Err(PlatformError::Win32("GetMonitorInfoW failed".to_owned()));
+                }
+                info.rcMonitor
+            };
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = rc;
+            let class_w = wide_str(POPUP_CLASS_NAME);
+            // SAFETY: NULL module handle retrieves the current executable HINSTANCE.
+            let hinst = unsafe { GetModuleHandleW(None) }
+                .map_err(|e| PlatformError::Win32(format!("GetModuleHandleW: {e}")))?;
+            REGISTER_POPUP_CLASS.call_once(|| {
+                // SAFETY: Registers the black full screen popup class once per process.
+                unsafe {
+                    let wc = WNDCLASSW {
+                        style: CS_DBLCLKS,
+                        lpfnWndProc: Some(popup_wnd_proc),
+                        hInstance: hinst.into(),
+                        hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                        lpszClassName: PCWSTR(class_w.as_ptr()),
+                        ..Default::default()
+                    };
+                    RegisterClassW(&wc);
+                }
+            });
+            let title = wide_str("Shear");
+            // SAFETY: Creates a popup owned by the app window so it shares its taskbar entry.
+            let popup = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(class_w.as_ptr()),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP | WS_CLIPCHILDREN,
+                    left,
+                    top,
+                    right - left,
+                    bottom - top,
+                    Some(self.parent),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }
+            .map_err(|e| PlatformError::Win32(format!("CreateWindowExW(popup): {e}")))?;
+            POPUP_INPUT.with_borrow_mut(Vec::clear);
+            // SAFETY: Reparents our live child into the popup. It stays disabled, so mouse input
+            // reaches the popup, and the popup takes the keyboard. A failed reparent leaves the
+            // child in the stage, so only the empty popup needs undoing.
+            unsafe {
+                if SetParent(self.hwnd, Some(popup)).is_err() {
+                    let _ = DestroyWindow(popup);
+                    return Err(PlatformError::Win32("SetParent(popup) failed".to_owned()));
+                }
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    0,
+                    0,
+                    right - left,
+                    bottom - top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(popup, SW_SHOW);
+                let _ = SetForegroundWindow(popup);
+                let _ = SetFocus(Some(popup));
+            }
+            self.popup.set(Some(popup));
+            Ok(())
+        }
+
+        /// Returns the video to the app window. The caller lays it out in the stage again.
+        /// On failure the video stays visible in the popup, still full screen.
+        pub fn exit_full_screen(&self) -> Result<(), PlatformError> {
+            let Some(popup) = self.popup.take() else {
+                return Ok(());
+            };
+            // SAFETY: Returns our live child to its parent before the popup goes, so destroying
+            // the popup never destroys the video HWND with it.
+            unsafe {
+                if SetParent(self.hwnd, Some(self.parent)).is_err() {
+                    // The popup must not take the child down, so it stays until Drop.
+                    self.popup.set(Some(popup));
+                    return Err(PlatformError::Win32(
+                        "SetParent(app window) failed".to_owned(),
+                    ));
+                }
+                let _ = DestroyWindow(popup);
+                let _ = SetForegroundWindow(self.parent);
+            }
+            POPUP_INPUT.with_borrow_mut(Vec::clear);
+            Ok(())
+        }
+
+        /// Keeps a separate overlay window (the player bar) above the popup without making it
+        /// topmost, so it follows the popup through Alt+Tab and minimize.
+        pub fn own_overlay(&self, overlay_raw: isize) {
+            let Some(popup) = self.popup.get() else {
+                return;
+            };
+            let overlay = HWND(overlay_raw as *mut _);
+            // SAFETY: `IsWindow` only checks whether the handle still names a window.
+            if !unsafe { IsWindow(Some(overlay)) }.as_bool() {
+                return;
+            }
+            // SAFETY: Sets the owner of a live top-level window, drops its topmost flag, and turns
+            // off DWM's frame drawing, which would otherwise draw a line across a transparent edge.
+            unsafe {
+                let no_frame = DWMNCRP_DISABLED;
+                let _ = DwmSetWindowAttribute(
+                    overlay,
+                    DWMWA_NCRENDERING_POLICY,
+                    std::ptr::from_ref(&no_frame).cast(),
+                    std::mem::size_of_val(&no_frame) as u32,
+                );
+                SetWindowLongPtrW(overlay, GWLP_HWNDPARENT, popup.0 as isize);
+                let _ = SetWindowPos(
+                    overlay,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            dock_to_bottom(overlay, popup);
+        }
+
+        /// Shows or hides the overlay without activating it. Hiding it while it has the keyboard
+        /// hands the keyboard back to the popup, so shortcuts keep working.
+        pub fn show_overlay(&self, overlay_raw: isize, visible: bool) {
+            let Some(popup) = self.popup.get() else {
+                return;
+            };
+            let overlay = HWND(overlay_raw as *mut _);
+            // SAFETY: `IsWindow` only checks whether the handle still names a window.
+            if !unsafe { IsWindow(Some(overlay)) }.as_bool() {
+                return;
+            }
+            // SAFETY: Toggles a live top-level window and refocuses our live popup.
+            unsafe {
+                let had_keyboard = GetForegroundWindow() == overlay;
+                let _ = ShowWindow(overlay, if visible { SW_SHOWNA } else { SW_HIDE });
+                if !visible && had_keyboard {
+                    let _ = SetForegroundWindow(popup);
+                    let _ = SetFocus(Some(popup));
+                }
+            }
+        }
+
+        /// Takes the input the full screen popup received since the last call.
+        #[must_use]
+        pub fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
+            POPUP_INPUT.with_borrow_mut(std::mem::take)
         }
 
         #[must_use]
@@ -131,12 +479,194 @@ mod win_impl {
 
     impl Drop for ChildVideoHost {
         fn drop(&mut self) {
+            let _ = self.exit_full_screen();
             if !self.hwnd.0.is_null() {
                 // SAFETY: Destroys our owned child HWND on shutdown.
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
             }
+            if let Some(popup) = self.popup.take() {
+                // SAFETY: Destroys the popup a failed reparent left behind, now that it is empty.
+                unsafe {
+                    let _ = DestroyWindow(popup);
+                }
+            }
+        }
+    }
+
+    /// Places `overlay` so its client area spans the bottom of the monitor `popup` covers, in
+    /// physical pixels. GPUI positions windows in logical pixels and adds frame insets, which can
+    /// leave the client a few pixels off the monitor's bottom edge at fractional scales.
+    /// The window's outer rect and its client area's screen rect, the one model docking, hit
+    /// testing and the fallback size all use.
+    fn window_and_client(hwnd: HWND) -> Option<(RECT, RECT)> {
+        let mut window = RECT::default();
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        // SAFETY: Reads the rects of a live window.
+        unsafe {
+            if GetWindowRect(hwnd, &mut window).is_err()
+                || GetClientRect(hwnd, &mut client).is_err()
+                || !ClientToScreen(hwnd, &mut origin).as_bool()
+            {
+                return None;
+            }
+        }
+        Some((
+            window,
+            RECT {
+                left: origin.x,
+                top: origin.y,
+                right: origin.x + client.right,
+                bottom: origin.y + client.bottom,
+            },
+        ))
+    }
+
+    fn insets_of(window: RECT, client: RECT) -> super::FrameInsets {
+        super::FrameInsets {
+            left: client.left - window.left,
+            top: client.top - window.top,
+            right: window.right - client.right,
+            bottom: window.bottom - client.bottom,
+        }
+    }
+
+    /// Docks `overlay` so its client area, `client_h` tall (or its current height), spans the
+    /// bottom of the monitor `popup` covers. Moves it only when it is not already there.
+    fn dock_to_bottom_with(overlay: HWND, popup: HWND, client_h: Option<i32>) {
+        let mut monitor = RECT::default();
+        // SAFETY: Reads a live window's rect.
+        if unsafe { GetWindowRect(popup, &mut monitor) }.is_err() {
+            return;
+        }
+        let Some((window, client)) = window_and_client(overlay) else {
+            return;
+        };
+        let current = (
+            window.left,
+            window.top,
+            window.right - window.left,
+            window.bottom - window.top,
+        );
+        if let Some((x, y, w, h)) = super::redock_rect(
+            current,
+            (monitor.left, monitor.top, monitor.right, monitor.bottom),
+            client_h.unwrap_or(client.bottom - client.top),
+            insets_of(window, client),
+        ) {
+            // SAFETY: Moves a live window owned by this thread.
+            unsafe {
+                let _ = SetWindowPos(overlay, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    fn dock_to_bottom(overlay: HWND, popup: HWND) {
+        dock_to_bottom_with(overlay, popup, None);
+    }
+
+    const PASS_THROUGH_ID: usize = 1;
+
+    unsafe extern "system" fn pass_through_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        strip_logical_px: usize,
+    ) -> LRESULT {
+        match msg {
+            WM_NCDESTROY => {
+                // SAFETY: Removes our subclass from the window being destroyed.
+                unsafe {
+                    let _ = RemoveWindowSubclass(hwnd, Some(pass_through_proc), PASS_THROUGH_ID);
+                }
+            }
+            WM_NCHITTEST => {
+                // SAFETY: Reads the live window's DPI for the hit test.
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                let y = i32::from((lparam.0 >> 16) as i16);
+                if let Some((_, client)) = window_and_client(hwnd)
+                    && super::in_click_through_band(
+                        y,
+                        client.bottom,
+                        super::physical_px(strip_logical_px as f32, dpi),
+                    )
+                {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+            }
+            // A DPI change or any resize (GPUI re-laying out the band, say) moves the window
+            // in logical pixels; dock it back to the monitor's bottom edge afterwards.
+            WM_DPICHANGED | WM_WINDOWPOSCHANGED => {
+                // SAFETY: Lets GPUI handle the message first.
+                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                // SAFETY: Reads the owner of a live window: the full screen popup.
+                if let Ok(popup) = unsafe { GetWindow(hwnd, GW_OWNER) } {
+                    dock_to_bottom(hwnd, popup);
+                }
+                return result;
+            }
+            _ => {}
+        }
+        // SAFETY: Hands every other message to the window's own procedure.
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Whether the cursor is over the bottom `strip_logical_px` of `overlay_raw` right now. The
+    /// overlay cannot rely on hearing the pointer leave through its click-through band.
+    #[must_use]
+    pub fn cursor_over_bottom_strip(overlay_raw: isize, strip_logical_px: f32) -> bool {
+        let overlay = HWND(overlay_raw as *mut _);
+        let mut pt = POINT::default();
+        // SAFETY: Reads the cursor position and a live window's DPI.
+        let (ok, dpi) = unsafe {
+            (
+                IsWindow(Some(overlay)).as_bool() && GetCursorPos(&mut pt).is_ok(),
+                GetDpiForWindow(overlay),
+            )
+        };
+        let Some((_, client)) = window_and_client(overlay).filter(|_| ok) else {
+            return false;
+        };
+        pt.x >= client.left
+            && pt.x < client.right
+            && pt.y < client.bottom
+            && !super::in_click_through_band(
+                pt.y,
+                client.bottom,
+                super::physical_px(strip_logical_px, dpi),
+            )
+    }
+
+    /// Lets mouse input above the bottom `strip_logical_px` of `overlay_raw` fall through to the
+    /// window below it on the same thread, so a transparent band never takes clicks.
+    ///
+    /// Returns false if the band could not be made click-through. The overlay is then shrunk to
+    /// the strip itself, so the band never swallows clicks meant for the video.
+    pub fn pass_mouse_through_above(overlay_raw: isize, strip_logical_px: f32) -> bool {
+        let overlay = HWND(overlay_raw as *mut _);
+        // SAFETY: Subclasses a live window owned by this thread; the subclass removes itself on
+        // WM_NCDESTROY.
+        unsafe {
+            if !IsWindow(Some(overlay)).as_bool() {
+                return false;
+            }
+            let subclassed = SetWindowSubclass(
+                overlay,
+                Some(pass_through_proc),
+                PASS_THROUGH_ID,
+                strip_logical_px.max(0.0) as usize,
+            )
+            .as_bool();
+            if !subclassed && let Ok(popup) = GetWindow(overlay, GW_OWNER) {
+                // The client area shrinks to the strip itself, still docked to the bottom.
+                let strip_px = super::physical_px(strip_logical_px, GetDpiForWindow(overlay));
+                dock_to_bottom_with(overlay, popup, Some(strip_px));
+            }
+            subclassed
         }
     }
 
@@ -147,41 +677,22 @@ mod win_impl {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
-
-    #[must_use]
-    pub fn is_window_maximized(hwnd_raw: isize) -> bool {
-        if hwnd_raw == 0 {
-            return false;
-        }
-        let hwnd = HWND(hwnd_raw as *mut _);
-        // SAFETY: `IsZoomed` safely queries whether a top-level HWND is maximized.
-        unsafe { IsZoomed(hwnd) }.as_bool()
-    }
-
-    /// Toggles a top-level Win32 window cleanly between maximized and restored states without
-    /// altering titlebar caption buttons or child HWND composition.
-    pub fn toggle_window_maximized(hwnd_raw: isize) {
-        if hwnd_raw == 0 {
-            return;
-        }
-        let hwnd = HWND(hwnd_raw as *mut _);
-        let cmd = if is_window_maximized(hwnd_raw) {
-            SW_NORMAL
-        } else {
-            SW_MAXIMIZE
-        };
-        // SAFETY: Posts an asynchronous maximize/restore transition to the live top-level HWND.
-        unsafe {
-            let _ = ShowWindowAsync(hwnd, cmd);
-        }
-    }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
-    ChildVideoHost, is_window_maximized, toggle_window_maximized, window_dpi_scale,
+    ChildVideoHost, cursor_over_bottom_strip, pass_mouse_through_above, window_dpi_scale,
 };
 
+#[cfg(not(windows))]
+pub fn pass_mouse_through_above(_: isize, _: f32) -> bool {
+    false
+}
+#[cfg(not(windows))]
+#[must_use]
+pub fn cursor_over_bottom_strip(_: isize, _: f32) -> bool {
+    false
+}
 #[cfg(not(windows))]
 pub struct ChildVideoHost;
 #[cfg(not(windows))]
@@ -194,11 +705,113 @@ impl ChildVideoHost {
     }
     pub fn set_bounds(&self, _: i32, _: i32, _: i32, _: i32) {}
     pub fn set_visible(&self, _: bool) {}
+    #[must_use]
+    pub fn is_full_screen(&self) -> bool {
+        false
+    }
+    pub fn enter_full_screen(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Win32("Windows only".to_owned()))
+    }
+    pub fn exit_full_screen(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+    pub fn own_overlay(&self, _: isize) {}
+    pub fn show_overlay(&self, _: isize, _: bool) {}
+    #[must_use]
+    pub fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
+        Vec::new()
+    }
 }
-#[cfg(not(windows))]
-#[must_use]
-pub fn is_window_maximized(_: isize) -> bool {
-    false
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FrameInsets, bottom_docked_window_rect, in_click_through_band, physical_px, redock_rect,
+    };
+
+    #[test]
+    fn the_bar_client_area_is_flush_with_the_monitor_bottom_at_common_scales() {
+        let monitors = [(0, 0, 1920, 1080), (0, 0, 2560, 1440), (-1920, 0, 0, 1080)];
+        // GPUI's PopUp frame: 9px invisible borders on the sides and bottom, none on top.
+        let insets = FrameInsets {
+            left: 9,
+            top: 0,
+            right: 9,
+            bottom: 9,
+        };
+        for monitor in monitors {
+            for scale in [1.0_f32, 1.25, 1.5] {
+                let client_h = (324.3_f32 * scale).round() as i32;
+                let (x, y, w, h) = bottom_docked_window_rect(monitor, client_h, insets);
+                let client = (
+                    x + insets.left,
+                    y + insets.top,
+                    x + w - insets.right,
+                    y + h - insets.bottom,
+                );
+                assert_eq!(
+                    client.3, monitor.3,
+                    "client bottom at {scale}x on {monitor:?}"
+                );
+                assert_eq!((client.0, client.2), (monitor.0, monitor.2), "full width");
+                assert_eq!(client.3 - client.1, client_h, "height kept");
+            }
+        }
+    }
+
+    #[test]
+    fn the_click_through_band_ends_where_the_docked_bar_begins() {
+        let monitor = (0, 0, 2560, 1440);
+        let insets = FrameInsets {
+            left: 9,
+            top: 0,
+            right: 9,
+            bottom: 9,
+        };
+        for dpi in [96, 120, 144] {
+            let strip = physical_px(118.0, dpi);
+            let client_h = strip + physical_px(248.0, dpi);
+            let (_, y, _, h) = bottom_docked_window_rect(monitor, client_h, insets);
+            let client_bottom = y + h - insets.bottom;
+            assert_eq!(client_bottom, monitor.3);
+            let bar_top = client_bottom - strip;
+            assert!(
+                !in_click_through_band(bar_top, client_bottom, strip),
+                "bar's top row clicks"
+            );
+            assert!(
+                in_click_through_band(bar_top - 1, client_bottom, strip),
+                "band above passes"
+            );
+            // The outer bottom, which the old hit test used, is 9px lower and would have
+            // passed the bar's top 9 rows through.
+            let outer_bottom = y + h;
+            assert!(in_click_through_band(bar_top, outer_bottom, strip));
+        }
+    }
+
+    #[test]
+    fn a_dpi_change_re_docks_once_and_then_stays() {
+        let monitor = (0, 0, 2560, 1440);
+        let insets = FrameInsets {
+            left: 9,
+            top: 0,
+            right: 9,
+            bottom: 9,
+        };
+        let docked_125 = bottom_docked_window_rect(monitor, physical_px(366.0, 120), insets);
+        assert_eq!(
+            redock_rect(docked_125, monitor, physical_px(366.0, 120), insets),
+            None
+        );
+        // At 150% GPUI resizes the client in place; the window must move back down.
+        let moved = redock_rect(docked_125, monitor, physical_px(366.0, 144), insets)
+            .expect("a DPI change re-docks");
+        let (_, y, _, h) = moved;
+        assert_eq!(y + h - insets.bottom, monitor.3);
+        assert_eq!(
+            redock_rect(moved, monitor, physical_px(366.0, 144), insets),
+            None
+        );
+    }
 }
-#[cfg(not(windows))]
-pub fn toggle_window_maximized(_: isize) {}

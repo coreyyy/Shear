@@ -48,6 +48,8 @@ pub enum Glyph {
     ArrowDown,
     GripVertical,
     Gauge,
+    FullScreen,
+    ExitFullScreen,
 }
 
 impl Glyph {
@@ -98,6 +100,8 @@ impl Glyph {
             Self::ArrowDown => include_bytes!("../assets/icons/arrow-down.svg"),
             Self::GripVertical => include_bytes!("../assets/icons/grip-vertical.svg"),
             Self::Gauge => include_bytes!("../assets/icons/gauge.svg"),
+            Self::FullScreen => include_bytes!("../assets/icons/maximize-2.svg"),
+            Self::ExitFullScreen => include_bytes!("../assets/icons/minimize-2.svg"),
         }
     }
 }
@@ -141,6 +145,8 @@ mod tests {
             Glyph::GripVertical,
             Glyph::Gauge,
             Glyph::Minus,
+            Glyph::FullScreen,
+            Glyph::ExitFullScreen,
         ];
 
         let mut seen: Vec<&[u8]> = Vec::with_capacity(glyphs.len());

@@ -2373,6 +2373,283 @@ pub fn should_draw_overview_grip(grip_x: f32, grip_w: f32, stem_cx: f32, edge_ho
     edge_hot || (stem_cx - (grip_x + grip_w * 0.5)).abs() >= 6.5
 }
 
+fn track_x(sec: f64, dur: f64, (track_x0, track_w): (f32, f32)) -> f32 {
+    track_x0 + ((sec / dur).clamp(0.0, 1.0) as f32) * track_w
+}
+
+/// Horizontal `(x, width)` spans of the requested kept ranges on a full-duration track.
+fn kept_segment_spans(
+    media: &IndexedMedia,
+    kept_segments: &[SafeCutRange],
+    dur: f64,
+    track: (f32, f32),
+) -> Vec<(f32, f32)> {
+    let track_end = track.0 + track.1;
+    kept_segments
+        .iter()
+        .filter_map(|seg| {
+            let sx = track_x(
+                media.index.boundary_timeline_sec(seg.requested.start()),
+                dur,
+                track,
+            );
+            let ex = track_x(
+                media.index.boundary_timeline_sec(seg.requested.end()),
+                dur,
+                track,
+            );
+            let sw = (ex - sx).max(3.0).min((track_end - sx).max(0.0));
+            (sw > 0.0).then_some((sx, sw))
+        })
+        .collect()
+}
+
+fn paint_track_bar(window: &mut Window, x: f32, w: f32, mid_y: f32, h: f32, color: Hsla) {
+    window.paint_quad(
+        fill(
+            Bounds::new(point(px(x), px(mid_y - h * 0.5)), size(px(w), px(h))),
+            color,
+        )
+        .corner_radii(Corners::all(px(h * 0.5))),
+    );
+}
+
+/// A pin dot of diameter `d` with a one-pixel outline, kept inside the track.
+fn paint_pin_dot(
+    window: &mut Window,
+    palette: &TimelinePalette,
+    pin_x: f32,
+    (track_x0, track_w): (f32, f32),
+    mid_y: f32,
+    d: f32,
+    ring: f32,
+) {
+    let r = d * 0.5;
+    let dot_x = (pin_x - r).clamp(track_x0, (track_x0 + track_w - d).max(track_x0));
+    window.paint_quad(
+        fill(
+            Bounds::new(
+                point(px(dot_x - ring), px(mid_y - r - ring)),
+                size(px(d + ring * 2.0), px(d + ring * 2.0)),
+            ),
+            palette.marker_outline,
+        )
+        .corner_radii(Corners::all(px(r + ring))),
+    );
+    window.paint_quad(
+        fill(
+            Bounds::new(point(px(dot_x), px(mid_y - r)), size(px(d), px(d))),
+            palette.marker_pin.opacity(0.95),
+        )
+        .corner_radii(Corners::all(px(r))),
+    );
+}
+
+/// Edit state for the full screen seek bar: what the main timeline marks, read-only.
+#[derive(Clone)]
+pub struct SeekTrackData {
+    pub palette: TimelinePalette,
+    pub duration_sec: f64,
+    pub playhead_sec: f64,
+    pub kept_segments: Vec<SafeCutRange>,
+    pub active_segment: usize,
+    pub pins_sec: Vec<f64>,
+    /// Empty unless keyframe snapping applies, by the same rule trims use.
+    pub keyframe_ticks: Vec<RulerKeyframeTick>,
+    pub media: Option<Arc<IndexedMedia>>,
+    pub hovered: bool,
+}
+
+/// Seek bar geometry, computed apart from painting so tests can read what the bar shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeekTrackMarks {
+    pub rail_h: f32,
+    /// `(x, width)` of each kept range.
+    pub kept: Vec<(f32, f32)>,
+    /// In and out points: `(x, is_active_segment)`.
+    pub edges: Vec<(f32, bool)>,
+    pub pins: Vec<f32>,
+    pub keyframes: Vec<(f32, bool)>,
+    pub playhead_x: f32,
+}
+
+pub const SEEK_RAIL_HEIGHT: f32 = 6.0;
+pub const SEEK_RAIL_HEIGHT_HOVER: f32 = 12.0;
+
+#[must_use]
+pub fn compute_seek_track_marks(data: &SeekTrackData, track: (f32, f32)) -> SeekTrackMarks {
+    let dur = data.duration_sec.max(1e-6);
+    let rail_h = if data.hovered {
+        SEEK_RAIL_HEIGHT_HOVER
+    } else {
+        SEEK_RAIL_HEIGHT
+    };
+    let mut marks = SeekTrackMarks {
+        rail_h,
+        kept: Vec::new(),
+        edges: Vec::new(),
+        pins: data
+            .pins_sec
+            .iter()
+            .map(|&sec| track_x(sec, dur, track))
+            .collect(),
+        keyframes: data
+            .keyframe_ticks
+            .iter()
+            .filter(|tick| tick.time_sec.is_finite())
+            .map(|tick| (track_x(tick.time_sec, dur, track), tick.is_open_gop))
+            .collect(),
+        playhead_x: track_x(data.playhead_sec, dur, track),
+    };
+    if let Some(m) = &data.media {
+        marks.kept = kept_segment_spans(m, &data.kept_segments, dur, track);
+        for (idx, seg) in data.kept_segments.iter().enumerate() {
+            let active = idx == data.active_segment;
+            for frame in [seg.requested.start(), seg.requested.end()] {
+                let x = track_x(m.index.boundary_timeline_sec(frame), dur, track);
+                marks.edges.push((x, active));
+            }
+        }
+    }
+    marks
+}
+
+/// The full screen seek bar, drawn to read at a glance over any footage: a dark backing, the
+/// removed parts dim, each kept range a solid block in the timeline's accent, in and out points
+/// as clip-edge brackets in the trim handle colours, pins with a ring, and keyframe ticks that
+/// cross the rail more quietly than the brackets.
+pub fn render_seek_track_canvas(data: SeekTrackData) -> impl Element {
+    canvas(
+        move |bounds, _, _| bounds,
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let x0 = f32::from(bounds.origin.x);
+            let w = f32::from(bounds.size.width).max(1.0);
+            let mid_y = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+            if data.duration_sec <= 0.0 {
+                return;
+            }
+            let palette = &data.palette;
+            let track = (x0, w);
+            let marks = compute_seek_track_marks(&data, track);
+            let rail_h = marks.rail_h;
+
+            // Contrast over bright footage: a dark backing, then the removed parts dim on it.
+            paint_track_bar(
+                window,
+                x0 - 2.0,
+                w + 4.0,
+                mid_y,
+                rail_h + 4.0,
+                palette.discard_mask,
+            );
+            paint_track_bar(
+                window,
+                x0,
+                w,
+                mid_y,
+                rail_h,
+                palette.overview_rail.opacity(0.45),
+            );
+            // Each kept range is its own block; a dark seam keeps touching ranges apart.
+            for &(sx, sw) in &marks.kept {
+                paint_track_bar(window, sx, sw, mid_y, rail_h, palette.accent_strong);
+                for edge_x in [sx, sx + sw] {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(edge_x - 1.0), px(mid_y - rail_h * 0.5)),
+                            size(px(2.0), px(rail_h)),
+                        ),
+                        palette.discard_mask,
+                    ));
+                }
+            }
+            let tick_h = rail_h + 10.0;
+            for &(kx, is_open_gop) in &marks.keyframes {
+                let col = if is_open_gop {
+                    palette.ruler_keyframe_open_gop
+                } else {
+                    palette.ruler_keyframe_idr
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(kx - 1.5), px(mid_y - tick_h * 0.5)),
+                        size(px(3.0), px(tick_h)),
+                    ),
+                    palette.discard_mask,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(kx - 0.75), px(mid_y - tick_h * 0.5 + 1.0)),
+                        size(px(1.5), px(tick_h - 2.0)),
+                    ),
+                    col,
+                ));
+            }
+            // In and out points: brackets twice the rail's height, feet pointing into the clip.
+            let bracket_h = rail_h * 2.0 + 4.0;
+            let top = mid_y - bracket_h * 0.5;
+            for (i, &(ex, active)) in marks.edges.iter().enumerate() {
+                let col = if active {
+                    palette.handle_active
+                } else {
+                    palette.handle_inactive
+                };
+                let inward = if i % 2 == 0 { 1.0 } else { -1.0 };
+                let foot_x = if inward > 0.0 { ex } else { ex - 6.0 };
+                for (bx, by, bw, bh) in [
+                    (ex - 1.5, top, 3.0, bracket_h),
+                    (foot_x, top, 6.0, 3.0),
+                    (foot_x, top + bracket_h - 3.0, 6.0, 3.0),
+                ] {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(bx - 1.0), px(by - 1.0)),
+                            size(px(bw + 2.0), px(bh + 2.0)),
+                        ),
+                        palette.handle_shadow,
+                    ));
+                }
+                for (bx, by, bw, bh) in [
+                    (ex - 1.5, top, 3.0, bracket_h),
+                    (foot_x, top, 6.0, 3.0),
+                    (foot_x, top + bracket_h - 3.0, 6.0, 3.0),
+                ] {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))),
+                        col,
+                    ));
+                }
+            }
+            for &pin_x in &marks.pins {
+                paint_pin_dot(window, palette, pin_x, track, mid_y, 11.0, 2.0);
+            }
+            let knob = if data.hovered { 22.0_f32 } else { 18.0 };
+            let kx = (marks.playhead_x - knob * 0.5).clamp(x0 - knob * 0.5, x0 + w - knob * 0.5);
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(kx - 2.0), px(mid_y - knob * 0.5 - 2.0)),
+                        size(px(knob + 4.0), px(knob + 4.0)),
+                    ),
+                    palette.discard_mask,
+                )
+                .corner_radii(Corners::all(px(knob * 0.5 + 2.0))),
+            );
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(kx), px(mid_y - knob * 0.5)),
+                        size(px(knob), px(knob)),
+                    ),
+                    palette.handle_hover,
+                )
+                .corner_radii(Corners::all(px(knob * 0.5))),
+            );
+        },
+    )
+    .size_full()
+}
+
 /// Renders the `OVERVIEW_SCROLLBAR_HEIGHT` overview minimap canvas (segments, pins, viewport lens, playhead).
 pub fn render_overview_scrollbar_canvas(data: OverviewScrollbarData) -> impl Element {
     let OverviewScrollbarData {
@@ -2427,53 +2704,27 @@ pub fn render_overview_scrollbar_canvas(data: OverviewScrollbarData) -> impl Ele
                 .corner_radii(Corners::all(px(1.0))),
             );
 
+            let track = (track_x0, track_w);
             if let Some(m) = &media {
                 let (seg_h, seg_col) = if geom.is_zoomed {
                     (3.5_f32, palette.overview_segment_zoomed)
                 } else {
                     (5.0_f32, palette.overview_segment)
                 };
-                let seg_r = Corners::all(px(seg_h * 0.5));
-                for seg in &kept_segments {
-                    let req_s = m.index.boundary_timeline_sec(seg.requested.start());
-                    let req_e = m.index.boundary_timeline_sec(seg.requested.end());
-                    let sx = track_x0 + ((req_s / dur).clamp(0.0, 1.0) as f32) * track_w;
-                    let ex = track_x0 + ((req_e / dur).clamp(0.0, 1.0) as f32) * track_w;
-                    let sw = (ex - sx).max(3.0).min((track_x0 + track_w - sx).max(0.0));
-                    if sw > 0.0 {
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(px(sx), px(mid_y - seg_h * 0.5)),
-                                    size(px(sw), px(seg_h)),
-                                ),
-                                seg_col,
-                            )
-                            .corner_radii(seg_r),
-                        );
-                    }
+                for (sx, sw) in kept_segment_spans(m, &kept_segments, dur, track) {
+                    paint_track_bar(window, sx, sw, mid_y, seg_h, seg_col);
                 }
             }
 
             for &pin_sec in &pins_sec {
-                let px_x = track_x0 + ((pin_sec / dur).clamp(0.0, 1.0) as f32) * track_w;
-                let dot_x = (px_x - 2.5).clamp(track_x0, (track_x0 + track_w - 5.0).max(track_x0));
-                window.paint_quad(
-                    fill(
-                        Bounds::new(
-                            point(px(dot_x - 1.0), px(mid_y - 3.5)),
-                            size(px(7.0), px(7.0)),
-                        ),
-                        palette.marker_outline,
-                    )
-                    .corner_radii(Corners::all(px(3.5))),
-                );
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(px(dot_x), px(mid_y - 2.5)), size(px(5.0), px(5.0))),
-                        palette.marker_pin.opacity(0.95),
-                    )
-                    .corner_radii(Corners::all(px(2.5))),
+                paint_pin_dot(
+                    window,
+                    &palette,
+                    track_x(pin_sec, dur, track),
+                    track,
+                    mid_y,
+                    5.0,
+                    1.0,
                 );
             }
 
