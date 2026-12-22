@@ -1,5 +1,8 @@
 use gpui::{CursorStyle, Modifiers, Pixels, Point};
-use shear_domain::{Crop, CropHandle, CropRect, DragRules, Edge, PictureArea};
+use shear_domain::transcode::MIN_ENCODED_SIDE;
+use shear_domain::{
+    Crop, CropAspect, CropHandle, CropRatio, CropRect, DragRules, Edge, PictureArea,
+};
 
 const HANDLE_REACH: f64 = 12.0;
 const DRAG_THRESHOLD: f64 = 3.0;
@@ -40,6 +43,30 @@ impl CropEdit {
     pub(crate) fn kept(&self) -> Option<CropRect> {
         (self.is_on && self.crop.region().is_some()).then(|| self.at(0).rect())
     }
+}
+
+/// The crop a typed ratio or size makes of `crop`, or why it makes none.
+pub(crate) fn typed_crop(text: &str, crop: Crop) -> Result<Crop, String> {
+    if text.contains(':') {
+        let ratio = CropRatio::parse(text).ok_or("Enter a ratio from 1:4 to 4:1")?;
+        let made = crop.with_aspect(CropAspect::Ratio(ratio));
+        let CropRect { width, height, .. } = made.rect();
+        return match crop.with_size((width, height)) {
+            Some(_) => Ok(made),
+            None => Err(format!("This picture is too small for {text}")),
+        };
+    }
+    let size = text
+        .split_once(['x', 'X', '×'])
+        .and_then(|(width, height)| Some((width.parse().ok()?, height.parse().ok()?)));
+    let Some(size) = size else {
+        return Err("Enter 21:9 or 1080x1350".to_owned());
+    };
+    crop.with_size(size).ok_or_else(|| {
+        let whole = crop.reset().rect();
+        let sides = |most: u32| format!("{}–{most}", MIN_ENCODED_SIDE.min(most));
+        format!("Enter {} × {}", sides(whole.width), sides(whole.height))
+    })
 }
 
 /// The pointer on the crop box. A drag stays here until the release puts it in the history.

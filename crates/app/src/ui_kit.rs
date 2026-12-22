@@ -351,6 +351,8 @@ pub struct SegChoice<T> {
     pub value: T,
     pub label: SharedString,
     pub mono: bool,
+    /// Shares out the space left over instead of giving every choice the same width.
+    pub fits_label: bool,
     pub enabled: bool,
     pub tip: Option<&'static str>,
 }
@@ -362,6 +364,7 @@ impl<T> SegChoice<T> {
             value,
             label: label.into(),
             mono: false,
+            fits_label: false,
             enabled: true,
             tip: None,
         }
@@ -370,6 +373,12 @@ impl<T> SegChoice<T> {
     #[must_use]
     pub const fn mono(mut self) -> Self {
         self.mono = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn fits_label(mut self) -> Self {
+        self.fits_label = true;
         self
     }
 
@@ -418,6 +427,7 @@ pub fn segmented_choice<V: 'static, T: Copy + PartialEq + 'static>(
                 .flex_1()
                 .flex_basis(px(0.0))
                 .min_w_0()
+                .when(ch.fits_label, |el| el.flex_auto().min_w(px(item_h)))
                 .h(px(item_h))
                 .rounded(px(seg_radius))
                 .overflow_hidden()

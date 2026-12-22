@@ -21,7 +21,7 @@ Shear is a native Rust and [GPUI](https://www.gpui.rs/) app for cutting and merg
 
 - Cut and trim video and audio losslessly, without re-encoding
 - Switch to GPU re-encode when you need frame-exact cuts or a target file size cap
-- Crop the video while re-encoding, freely or to 16:9, 9:16, 1:1, or 4:5
+- Crop the video while re-encoding by dragging a box, picking a shape like 16:9, or typing a ratio or size
 - Split clips, merge multiple files, and import chapters
 - Open audio files directly in a waveform view (MP3, FLAC, WAV, M4A, Opus)
 - Change speed, rotate 90 degrees, toggle individual tracks, strip metadata, and grab frame PNGs

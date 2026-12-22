@@ -223,19 +223,35 @@ impl Crop {
 
     #[must_use]
     pub fn with_aspect(self, aspect: CropAspect) -> Self {
-        let rect = aspect.ratio().map_or(self.rect, |ratio| {
-            let limit = even_size(self.frame);
-            let (width, height) = fit(ratio, f64::INFINITY, limit);
-            let at = self.rect;
-            CropRect {
+        let size = aspect
+            .ratio()
+            .map_or((self.rect.width, self.rect.height), |ratio| {
+                fit(ratio, f64::INFINITY, even_size(self.frame))
+            });
+        self.resized(size, aspect)
+    }
+
+    /// A free box of this size about the current middle, moved only as far as the picture needs.
+    /// Odd sides lose a pixel. `None` when a side is under [`MIN_ENCODED_SIDE`] or over the
+    /// picture.
+    #[must_use]
+    pub fn with_size(self, (width, height): (u32, u32)) -> Option<Self> {
+        let fits =
+            |side: u32, picture: u32| (MIN_ENCODED_SIDE.min(picture)..=picture).contains(&side);
+        (fits(width, self.frame.0) && fits(height, self.frame.1))
+            .then(|| self.resized(even_size((width, height)), CropAspect::Free))
+    }
+
+    fn resized(self, (width, height): (u32, u32), aspect: CropAspect) -> Self {
+        let limit = even_size(self.frame);
+        let at = self.rect;
+        Self {
+            rect: CropRect {
                 x: centred(at.x, at.width, width, limit.0),
                 y: centred(at.y, at.height, height, limit.1),
                 width,
                 height,
-            }
-        });
-        Self {
-            rect,
+            },
             aspect,
             ..self
         }
@@ -254,7 +270,7 @@ impl Crop {
         let limit = even_size(self.frame);
         let at = self.rect;
         let aspect = self.aspect.swapped();
-        let (width, height) = if at.height <= limit.0 && at.width <= limit.1 {
+        let size = if at.height <= limit.0 && at.width <= limit.1 {
             (at.height, at.width)
         } else if let Some(ratio) = aspect.ratio() {
             fit(ratio, f64::INFINITY, limit)
@@ -266,17 +282,7 @@ impl Crop {
                 height.max(MIN_ENCODED_SIDE.min(limit.1)),
             )
         };
-        let rect = CropRect {
-            x: centred(at.x, at.width, width, limit.0),
-            y: centred(at.y, at.height, height, limit.1),
-            width,
-            height,
-        };
-        Self {
-            rect,
-            aspect,
-            ..self
-        }
+        self.resized(size, aspect)
     }
 
     /// Moves the box by pixels of the picture, as far as the picture lets it.
@@ -764,6 +770,35 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_size_keeps_the_middle_and_is_never_changed_to_fit() {
+        let typed = |size| free_box().with_size(size);
+        assert_eq!(typed((400, 300)).unwrap().rect(), rect(600, 350, 400, 300));
+        let tall = crop(CropAspect::TALL).with_size((1000, 1000)).unwrap();
+        assert_eq!(tall.rect(), rect(460, 40, 1000, 1000));
+        assert_eq!(tall.aspect(), CropAspect::Free);
+        assert_eq!(
+            typed((1800, 1000)).unwrap().rect(),
+            rect(0, 0, 1800, 1000),
+            "stopped by the picture"
+        );
+        assert_eq!(
+            typed((401, 301)).unwrap().rect(),
+            rect(600, 350, 400, 300),
+            "odd sides"
+        );
+        assert_eq!(typed(FRAME).unwrap().region(), None);
+        for refused in [(1921, 1080), (1920, 1081), (159, 400), (400, 159), (0, 0)] {
+            assert_eq!(typed(refused), None, "{refused:?}");
+        }
+        let small = Crop::new((321, 121), CropAspect::Free).unwrap();
+        assert_eq!(
+            small.with_size((200, 121)).unwrap().rect(),
+            rect(60, 0, 200, 120)
+        );
+        assert_eq!(small.with_size((200, 119)), None);
+    }
+
+    #[test]
     fn resetting_gives_the_whole_picture_and_no_shape() {
         let reset = crop(CropAspect::TALL).moved((40.0, 0.0)).reset();
         assert_eq!(reset, crop(CropAspect::Free));
@@ -1034,6 +1069,9 @@ mod tests {
                                 (dragged.swapped(), aspect.swapped()),
                                 (dragged.reset(), CropAspect::Free),
                             ]);
+                            let typed = (dx.abs() as u32, dy.abs() as u32);
+                            let sized = dragged.with_size(typed);
+                            boxes.extend(sized.map(|made| (made, CropAspect::Free)));
                         }
                     }
                 }

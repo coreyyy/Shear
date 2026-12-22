@@ -90,7 +90,7 @@ use crate::icons::{Glyph, icon, icon_tinted};
 use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
 use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
 use crate::state::{
-    EditSnapshot, SegmentSpec, SizeLimitEditor, ThumbLruCache, TimecodeEditor,
+    EditSnapshot, FieldEditor, SegmentSpec, SheetField, ThumbLruCache, TimecodeEditor,
     nearest_boundary_index,
 };
 use crate::theme::Theme;
@@ -1606,6 +1606,15 @@ fn format_source_video_codec(codec: &str) -> String {
     }
 }
 
+/// The crop as the field on the Crop row takes it.
+fn crop_as_typed(crop: Crop) -> String {
+    let CropRect { width, height, .. } = crop.rect();
+    match crop.aspect() {
+        CropAspect::Free => format!("{width}x{height}"),
+        CropAspect::Ratio(ratio) => ratio.label(),
+    }
+}
+
 fn format_crop(crop: Crop) -> String {
     let CropRect { width, height, .. } = crop.rect();
     match crop.aspect() {
@@ -2780,10 +2789,19 @@ enum SheetRow {
     AdjustCollapsed,
 }
 
+/// A segment of the Crop row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropChoice {
+    Off,
+    Preset(CropAspect),
+    /// Opens the field for any other ratio or size.
+    Typed,
+}
+
 struct InspectorState {
     tab: InspectorTab,
     export_open_row: Option<SheetRow>,
-    size_limit_edit: Option<SizeLimitEditor>,
+    field_edit: Option<FieldEditor>,
 }
 
 impl InspectorState {
@@ -2791,7 +2809,7 @@ impl InspectorState {
         Self {
             tab,
             export_open_row: None,
-            size_limit_edit: None,
+            field_edit: None,
         }
     }
 
@@ -2804,13 +2822,21 @@ impl InspectorState {
 
     fn close_export_controls(&mut self) {
         self.export_open_row = None;
-        self.size_limit_edit = None;
+        self.field_edit = None;
+    }
+
+    fn open_field(&self, field: SheetField) -> Option<&FieldEditor> {
+        self.field_edit.as_ref().filter(|ed| ed.field == field)
     }
 
     fn retain_open_row(&mut self, groups: &[Vec<SheetRow>], can_expand: impl Fn(SheetRow) -> bool) {
-        self.export_open_row = self
-            .export_open_row
-            .filter(|row| groups.iter().any(|group| group.contains(row)) && can_expand(*row));
+        let stays =
+            |row: &SheetRow| groups.iter().any(|group| group.contains(row)) && can_expand(*row);
+        self.export_open_row = self.export_open_row.filter(stays);
+        // A hidden field would go on taking every key.
+        if self.open_field(SheetField::Crop).is_some() && !stays(&SheetRow::Crop) {
+            self.field_edit = None;
+        }
     }
 
     fn export_row_visible(&self, exporting: bool) -> bool {
@@ -4470,7 +4496,7 @@ struct ShearApp {
     scrollbar_bounds: Rc<Cell<Bounds<Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
     tc_input_bounds: Rc<Cell<Bounds<Pixels>>>,
-    size_limit_input_bounds: Rc<Cell<Bounds<Pixels>>>,
+    field_input_bounds: Rc<Cell<Bounds<Pixels>>>,
     tc_scroll_x: Rc<Cell<f32>>,
     taskbar: TaskbarProgress,
     _ipc_server: Option<IpcServer>,
@@ -4760,7 +4786,7 @@ impl ShearApp {
             scrollbar_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             tc_input_bounds: Rc::new(Cell::new(Bounds::default())),
-            size_limit_input_bounds: Rc::new(Cell::new(Bounds::default())),
+            field_input_bounds: Rc::new(Cell::new(Bounds::default())),
             tc_scroll_x: Rc::new(Cell::new(0.0)),
             taskbar: TaskbarProgress::new(parent_hwnd),
             _ipc_server: ipc_server,
@@ -8221,7 +8247,7 @@ impl ShearApp {
         }
         self.transcode_config.quality = quality;
         self.transcode_config.size_limit_mb = None;
-        self.inspector.size_limit_edit = None;
+        self.inspector.field_edit = None;
     }
 
     fn set_transcode_size_limit(&mut self, limit: Option<NonZeroU32>) {
@@ -8229,28 +8255,66 @@ impl ShearApp {
             return;
         }
         self.transcode_config.size_limit_mb = limit;
-        self.inspector.size_limit_edit = None;
+        self.inspector.field_edit = None;
     }
 
-    fn commit_size_limit_edit(&mut self) -> bool {
-        let Some(ed) = &self.inspector.size_limit_edit else {
-            return true;
-        };
-        match ed.parse_mb() {
-            Ok(mb) => {
-                self.transcode_config.size_limit_mb = Some(mb);
-                self.inspector.size_limit_edit = None;
-                true
-            }
-            Err(_) => false,
+    fn edit_field(
+        &mut self,
+        field: SheetField,
+        current: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inspector.field_edit = Some(FieldEditor::open(field, current));
+        self.inspector.export_open_row = None;
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// The crop typed into the open field, or why it is refused.
+    fn typed_crop(&self, ed: &FieldEditor) -> Result<Crop, String> {
+        let crop = self
+            .saved_crop()
+            .map(|edit| edit.at(self.export_rotation_cw))
+            .or_else(|| Crop::new(self.rotated_video_dims(), CropAspect::Free))
+            .ok_or("There is no picture to crop")?;
+        if ed.previous.as_ref() == Some(&ed.text) {
+            return Ok(crop);
+        }
+        crop::typed_crop(&ed.text, crop)
+    }
+
+    /// Why the open field cannot be used as it is.
+    fn field_error(&self) -> Option<String> {
+        let ed = self.inspector.field_edit.as_ref()?;
+        match ed.field {
+            SheetField::SizeLimit => ed.parse_mb().err().map(str::to_owned),
+            SheetField::Crop => self.typed_crop(ed).err(),
         }
     }
 
-    /// Clicking away keeps a valid size and drops an empty or invalid one, so the field never
+    fn commit_field_edit(&mut self) -> bool {
+        let Some(ed) = &self.inspector.field_edit else {
+            return true;
+        };
+        match ed.field {
+            SheetField::SizeLimit => match ed.parse_mb() {
+                Ok(mb) => self.transcode_config.size_limit_mb = Some(mb),
+                Err(_) => return false,
+            },
+            SheetField::Crop => match self.typed_crop(ed) {
+                Ok(crop) if self.can_change_crop() => self.change_crop(crop),
+                _ => return false,
+            },
+        }
+        self.inspector.field_edit = None;
+        true
+    }
+
+    /// Clicking away keeps a valid value and drops an empty or invalid one, so the field never
     /// holds keyboard shortcuts hostage.
-    fn dismiss_size_limit_on_click_away(&mut self) {
-        if !self.commit_size_limit_edit() {
-            self.inspector.size_limit_edit = None;
+    fn dismiss_field_on_click_away(&mut self) {
+        if !self.commit_field_edit() {
+            self.inspector.field_edit = None;
         }
     }
 
@@ -8579,12 +8643,7 @@ impl ShearApp {
     }
 
     fn has_export_compat_error(&self) -> bool {
-        if self
-            .inspector
-            .size_limit_edit
-            .as_ref()
-            .is_some_and(|ed| ed.parse_mb().is_err())
-        {
+        if self.field_error().is_some() {
             return true;
         }
         let (Some(media), Some(snap)) = (&self.media, self.effective_snapshot()) else {
@@ -11073,9 +11132,7 @@ impl ShearApp {
             &mut self.drag_mode,
             has_pointer,
             self.full_screen.is_some(),
-            self.modal_busy
-                || self.inspector.size_limit_edit.is_some()
-                || self.timecode_edit.is_some(),
+            self.modal_busy || self.inspector.field_edit.is_some() || self.timecode_edit.is_some(),
             export_row_visible,
             can_abort_export,
         ) {
@@ -11097,19 +11154,19 @@ impl ShearApp {
             return;
         }
 
-        if self.inspector.size_limit_edit.is_some() {
+        if self.inspector.field_edit.is_some() {
             match (ctrl, shift, key) {
                 (_, _, "escape") => {
-                    self.inspector.size_limit_edit = None;
+                    self.inspector.field_edit = None;
                     window.focus(&self.focus_handle, cx);
                 }
                 (_, _, "enter") => {
-                    if self.commit_size_limit_edit() {
+                    if self.commit_field_edit() {
                         window.focus(&self.focus_handle, cx);
                     }
                 }
                 (false, _, "tab") => {
-                    if self.commit_size_limit_edit() {
+                    if self.commit_field_edit() {
                         if shift {
                             window.focus_prev(cx);
                         } else {
@@ -11119,43 +11176,43 @@ impl ShearApp {
                     cx.stop_propagation();
                 }
                 (false, _, "backspace") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.backspace();
                     }
                 }
                 (false, _, "delete") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.delete();
                     }
                 }
                 (false, _, "left") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.move_left(shift);
                     }
                 }
                 (false, _, "right") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.move_right(shift);
                     }
                 }
                 (false, _, "home") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.move_home(shift);
                     }
                 }
                 (false, _, "end") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.move_end(shift);
                     }
                 }
                 (true, false, "a") => {
-                    if let Some(ed) = &mut self.inspector.size_limit_edit {
+                    if let Some(ed) = &mut self.inspector.field_edit {
                         ed.select_all();
                     }
                 }
                 (true, false, "v") => {
                     if let Some(txt) = cx.read_from_clipboard().and_then(|c| c.text())
-                        && let Some(ed) = &mut self.inspector.size_limit_edit
+                        && let Some(ed) = &mut self.inspector.field_edit
                     {
                         ed.insert_str(&txt);
                     }
@@ -11168,7 +11225,7 @@ impl ShearApp {
                         .and_then(|s| s.chars().next())
                         .or_else(|| (key.len() == 1).then(|| key.chars().next()).flatten());
                     if let Some(c) = ch
-                        && let Some(ed) = &mut self.inspector.size_limit_edit
+                        && let Some(ed) = &mut self.inspector.field_edit
                     {
                         ed.insert_char(c);
                     }
@@ -15544,7 +15601,7 @@ impl ShearApp {
                     .focus_visible(move |s| s.shadow(row_focus.clone()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.inspector.export_open_row = Some(row_kind);
-                        this.inspector.size_limit_edit = None;
+                        this.inspector.field_edit = None;
                         cx.notify();
                     }))
             })
@@ -15572,6 +15629,190 @@ impl ShearApp {
         sheet_row(theme, m.row_h, label, right)
     }
 
+    fn render_field_editor(
+        &self,
+        theme: &Theme,
+        m: SheetMetrics,
+        ed: &FieldEditor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let invalid = self.field_error().is_some();
+        let (before, selected, after) = ed.split_parts();
+        let bounds_cell = Rc::clone(&self.field_input_bounds);
+        let confirm_hover = theme.element_hover;
+        let confirm_press = theme.element_active;
+        let cancel_hover = theme.element_hover;
+        let cancel_press = theme.element_active;
+        let text_row = if ed.text.is_empty() {
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w(px(1.5))
+                        .h(px(12.0))
+                        .flex_none()
+                        .bg(theme.text)
+                        .with_animation(
+                            "field-caret-empty",
+                            Animation::new(Duration::from_millis(1060))
+                                .repeat()
+                                .with_steps(2),
+                            |el, d| el.opacity(if d < 0.5 { 1.0 } else { 0.0 }),
+                        ),
+                )
+                .child(
+                    div()
+                        .ml(px(2.0))
+                        .text_color(theme.text_faint)
+                        .child(match ed.field {
+                            SheetField::SizeLimit => "1–9999",
+                            SheetField::Crop => "21:9 or 1080x1350",
+                        }),
+                )
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .when(!before.is_empty(), |r| r.child(before.to_owned()))
+                .when(!selected.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .bg(theme.accent_strong.opacity(0.24))
+                            .rounded(px(2.5))
+                            .text_color(theme.text)
+                            .child(selected.to_owned()),
+                    )
+                })
+                .when(selected.is_empty(), |r| {
+                    r.child(
+                        div()
+                            .w(px(1.5))
+                            .h(px(12.0))
+                            .flex_none()
+                            .bg(theme.text)
+                            .with_animation(
+                                "field-caret",
+                                Animation::new(Duration::from_millis(1060))
+                                    .repeat()
+                                    .with_steps(2),
+                                |el, d| el.opacity(if d < 0.5 { 1.0 } else { 0.0 }),
+                            ),
+                    )
+                })
+                .when(!after.is_empty(), |r| r.child(after.to_owned()))
+        };
+
+        div()
+            .id("field-input")
+            .relative()
+            .w_full()
+            .h(px(m.row_h))
+            .px(px(8.0))
+            .rounded(px(Theme::button_radius()))
+            .bg(theme.input_bg)
+            .border_1()
+            .border_color(if invalid { theme.danger } else { theme.ring })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0))
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(Theme::TEXT_SM))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if invalid {
+                        theme.danger_muted
+                    } else {
+                        theme.text
+                    })
+                    .child(text_row),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("field-ok")
+                            .size(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(!invalid, move |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(confirm_hover))
+                                    .active(move |s| s.bg(confirm_press))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !invalid {
+                                    let _ = this.commit_field_edit();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(icon(
+                                Glyph::Check,
+                                10.5,
+                                if invalid {
+                                    theme.text_faint.opacity(0.4)
+                                } else {
+                                    theme.success
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("field-cancel")
+                            .size(px(16.0))
+                            .rounded(px(3.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(cancel_hover))
+                            .active(move |s| s.bg(cancel_press))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector.field_edit = None;
+                                cx.notify();
+                            }))
+                            .child(icon(Glyph::Close, 10.5, theme.text_faint)),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_size_limit_row(
         &self,
         theme: &Theme,
@@ -15583,179 +15824,9 @@ impl ShearApp {
         let cur_limit = self.transcode_config.size_limit_mb;
         let seg_radius = Theme::inset_radius(Theme::button_radius(), m.seg_pad);
 
-        let control: AnyElement = if let Some(ed) = &self.inspector.size_limit_edit {
-            let invalid = ed.parse_mb().is_err();
-            let (before, selected, after) = ed.split_parts();
-            let bounds_cell = Rc::clone(&self.size_limit_input_bounds);
-            let confirm_hover = theme.element_hover;
-            let confirm_press = theme.element_active;
-            let cancel_hover = theme.element_hover;
-            let cancel_press = theme.element_active;
-            let text_row = if ed.text.is_empty() {
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(1.5))
-                            .h(px(12.0))
-                            .flex_none()
-                            .bg(theme.text)
-                            .with_animation(
-                                "sz-caret-empty",
-                                Animation::new(Duration::from_millis(1060))
-                                    .repeat()
-                                    .with_steps(2),
-                                |el, d| el.opacity(if d < 0.5 { 1.0 } else { 0.0 }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .ml(px(2.0))
-                            .text_color(theme.text_faint)
-                            .child("1–9999"),
-                    )
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .when(!before.is_empty(), |r| r.child(before.to_owned()))
-                    .when(!selected.is_empty(), |r| {
-                        r.child(
-                            div()
-                                .bg(theme.accent_strong.opacity(0.24))
-                                .rounded(px(2.5))
-                                .text_color(theme.text)
-                                .child(selected.to_owned()),
-                        )
-                    })
-                    .when(selected.is_empty(), |r| {
-                        r.child(
-                            div()
-                                .w(px(1.5))
-                                .h(px(12.0))
-                                .flex_none()
-                                .bg(theme.text)
-                                .with_animation(
-                                    "sz-caret",
-                                    Animation::new(Duration::from_millis(1060))
-                                        .repeat()
-                                        .with_steps(2),
-                                    |el, d| el.opacity(if d < 0.5 { 1.0 } else { 0.0 }),
-                                ),
-                        )
-                    })
-                    .when(!after.is_empty(), |r| r.child(after.to_owned()))
-            };
-
-            div()
-                .id("sz-limit-input")
-                .relative()
-                .w_full()
-                .h(px(m.row_h))
-                .px(px(8.0))
-                .rounded(px(Theme::button_radius()))
-                .bg(theme.input_bg)
-                .border_1()
-                .border_color(if invalid { theme.danger } else { theme.ring })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
-                .cursor_text()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        window.focus(&this.focus_handle, cx);
-                    }),
-                )
-                .child(
-                    canvas(
-                        move |bounds, _, _| {
-                            bounds_cell.set(bounds);
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .inset_0(),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .font_family(theme.font_mono.clone())
-                        .text_size(px(Theme::TEXT_SM))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if invalid {
-                            theme.danger_muted
-                        } else {
-                            theme.text
-                        })
-                        .child(text_row),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id("sz-limit-ok")
-                                .size(px(16.0))
-                                .rounded(px(3.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(!invalid, move |el| {
-                                    el.cursor_pointer()
-                                        .hover(move |s| s.bg(confirm_hover))
-                                        .active(move |s| s.bg(confirm_press))
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !invalid {
-                                        let _ = this.commit_size_limit_edit();
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(icon(
-                                    Glyph::Check,
-                                    10.5,
-                                    if invalid {
-                                        theme.text_faint.opacity(0.4)
-                                    } else {
-                                        theme.success
-                                    },
-                                )),
-                        )
-                        .child(
-                            div()
-                                .id("sz-limit-cancel")
-                                .size(px(16.0))
-                                .rounded(px(3.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(cancel_hover))
-                                .active(move |s| s.bg(cancel_press))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inspector.size_limit_edit = None;
-                                    cx.notify();
-                                }))
-                                .child(icon(Glyph::Close, 10.5, theme.text_faint)),
-                        ),
-                )
-                .into_any_element()
+        let control: AnyElement = if let Some(ed) = self.inspector.open_field(SheetField::SizeLimit)
+        {
+            self.render_field_editor(theme, m, ed, cx)
         } else {
             let custom_mb = cur_limit.filter(|v| !SIZE_LIMIT_LADDER_MB.contains(&v.get()));
             let mut track = segmented_track_with_pad(theme, m.seg_pad)
@@ -15901,10 +15972,9 @@ impl ShearApp {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !exporting {
-                            this.inspector.size_limit_edit =
-                                Some(SizeLimitEditor::open(this.transcode_config.size_limit_mb));
-                            this.inspector.export_open_row = None;
-                            window.focus(&this.focus_handle, cx);
+                            let current = this.transcode_config.size_limit_mb;
+                            let text = current.map(|mb| mb.to_string());
+                            this.edit_field(SheetField::SizeLimit, text, window, cx);
                             cx.notify();
                         }
                     }))
@@ -16067,12 +16137,8 @@ impl ShearApp {
         } else {
             Vec::new()
         };
-        let size_edit_err = self
-            .inspector
-            .size_limit_edit
-            .as_ref()
-            .and_then(|ed| ed.parse_mb().err());
-        let has_compat_error = size_edit_err.is_some()
+        let field_error = self.field_error();
+        let has_compat_error = field_error.is_some()
             || compat_issues
                 .iter()
                 .any(|i| i.severity == IssueSeverity::Error);
@@ -16154,7 +16220,7 @@ impl ShearApp {
         let plan_matched = saved.is_some_and(ExportReceipt::is_plan_matched);
         let receipt_strip: Option<ReceiptStrip> = if exporting {
             None
-        } else if let Some(err_msg) = size_edit_err {
+        } else if let Some(err_msg) = field_error {
             Some(ReceiptStrip::Notice {
                 severity: IssueSeverity::Error,
                 message: err_msg.into(),
@@ -16688,6 +16754,12 @@ impl ShearApp {
                         )
                         .into_any_element()
                     }
+                    SheetRow::Crop
+                        if let Some(ed) = self.inspector.open_field(SheetField::Crop) =>
+                    {
+                        let field = self.render_field_editor(theme, m, ed, cx);
+                        sheet_row(theme, m.row_h, "Crop", field).into_any_element()
+                    }
                     SheetRow::Crop => {
                         let val_color = if active_crop.is_some() {
                             theme.text
@@ -16709,11 +16781,26 @@ impl ShearApp {
                             None,
                             cx,
                             |cx| {
+                                let aspect = active_crop.map(|crop| crop.aspect());
+                                let selected = match aspect {
+                                    None => CropChoice::Off,
+                                    Some(aspect) if CropAspect::PRESETS.contains(&aspect) => {
+                                        CropChoice::Preset(aspect)
+                                    }
+                                    Some(_) => CropChoice::Typed,
+                                };
+                                let typed = match aspect {
+                                    Some(aspect) if selected == CropChoice::Typed => aspect.label(),
+                                    _ => "+".to_owned(),
+                                };
+                                let presets = CropAspect::PRESETS.map(|aspect| {
+                                    SegChoice::new(CropChoice::Preset(aspect), aspect.label())
+                                });
                                 let choices =
-                                    std::iter::once(SegChoice::new(None, "Off"))
-                                        .chain(CropAspect::PRESETS.map(|aspect| {
-                                            SegChoice::new(Some(aspect), aspect.label())
-                                        }))
+                                    std::iter::once(SegChoice::new(CropChoice::Off, "Off"))
+                                        .chain(presets)
+                                        .chain([SegChoice::new(CropChoice::Typed, typed)])
+                                        .map(SegChoice::fits_label)
                                         .collect();
                                 segmented_choice(
                                     "tc-crop",
@@ -16724,10 +16811,24 @@ impl ShearApp {
                                     exporting,
                                     &focus_ring,
                                     choices,
-                                    Some(active_crop.map(|crop| crop.aspect())),
+                                    Some(selected),
                                     cx,
-                                    |this, aspect, _, _| {
-                                        this.set_crop_aspect(aspect);
+                                    |this, choice, window, cx| {
+                                        match choice {
+                                            CropChoice::Off => this.set_crop_aspect(None),
+                                            CropChoice::Preset(aspect) => {
+                                                this.set_crop_aspect(Some(aspect));
+                                            }
+                                            CropChoice::Typed => {
+                                                let current = this.shown_crop().map(crop_as_typed);
+                                                this.edit_field(
+                                                    SheetField::Crop,
+                                                    current,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        }
                                         this.inspector.export_open_row = None;
                                     },
                                 )
@@ -20930,10 +21031,16 @@ impl Render for ShearApp {
             .id("app-root")
             .track_focus(&self.focus_handle)
             // Capture before child controls can replace a drag or open a context menu.
-            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 if this.has_active_pointer_drag() {
                     window.prevent_default();
                     cx.stop_propagation();
+                } else if ev.button == MouseButton::Left
+                    && this.inspector.field_edit.is_some()
+                    && !this.field_input_bounds.get().contains(&ev.position)
+                {
+                    this.dismiss_field_on_click_away();
+                    cx.notify();
                 }
             }))
             .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| {
@@ -20972,20 +21079,10 @@ impl Render for ShearApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    let mut changed = false;
                     if this.timecode_edit.is_some()
                         && !this.tc_input_bounds.get().contains(&ev.position)
                         && this.dismiss_timecode_on_click_away()
                     {
-                        changed = true;
-                    }
-                    if this.inspector.size_limit_edit.is_some()
-                        && !this.size_limit_input_bounds.get().contains(&ev.position)
-                    {
-                        this.dismiss_size_limit_on_click_away();
-                        changed = true;
-                    }
-                    if changed {
                         cx.notify();
                     }
                 }),
@@ -22331,7 +22428,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shear_domain::{MergeAudioStream, MergeVideoStream, VideoPicture};
+    use shear_domain::{CropRatio, MergeAudioStream, MergeVideoStream, VideoPicture};
     use shear_domain::{StreamInfo, Timebase, check_export_compatibility};
 
     #[test]
@@ -24917,7 +25014,7 @@ mod tests {
             "full multi-clip Re-encode ({h_800_reencode_multi:.1}px) must fit in {vp_800:.1}px"
         );
 
-        let mut ed = SizeLimitEditor::open(None);
+        let mut ed = FieldEditor::open(SheetField::SizeLimit, None);
         assert!(ed.parse_mb().is_err());
         ed.insert_str("25");
         assert_eq!(ed.parse_mb().ok().map(NonZeroU32::get), Some(25));
@@ -28227,9 +28324,9 @@ mod tests {
         for (draft, kept) in [("", None), ("25.5", None), ("25", NonZeroU32::new(25))] {
             let target = app.update(cx, |a, cx| {
                 a.transcode_config.size_limit_mb = None;
-                let mut editor = SizeLimitEditor::open(None);
+                let mut editor = FieldEditor::open(SheetField::SizeLimit, None);
                 editor.insert_str(draft);
-                a.inspector.size_limit_edit = Some(editor);
+                a.inspector.field_edit = Some(editor);
                 cx.notify();
                 a.timeline_bounds.get().center()
             });
@@ -28237,7 +28334,7 @@ mod tests {
             cx.simulate_mouse_down(target, MouseButton::Left, Default::default());
             cx.simulate_mouse_up(target, MouseButton::Left, Default::default());
             app.read_with(cx, |a, _| {
-                assert!(a.inspector.size_limit_edit.is_none(), "{draft:?}");
+                assert!(a.inspector.field_edit.is_none(), "{draft:?}");
                 assert_eq!(a.transcode_config.size_limit_mb, kept, "{draft:?}");
             });
             let before = app.read_with(cx, |a, _| a.effective_snapshot());
@@ -37806,6 +37903,137 @@ mod tests {
         assert_eq!(crop_size(&app, cx), None);
     }
 
+    fn open_crop_field(app: &gpui::Entity<ShearApp>, cx: &mut gpui::VisualTestContext) {
+        app.update(cx, |a, cx| {
+            a.export_adjust_unfolded = true;
+            a.inspector.export_open_row = Some(SheetRow::Crop);
+            a.export_scroll.scroll_to_bottom();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let plus = cx.debug_bounds("tc-crop-6").unwrap();
+        cx.simulate_click(plus.center(), Default::default());
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.inspector.field_edit.is_some()));
+    }
+
+    #[gpui::test]
+    fn a_typed_ratio_or_size_is_one_crop_step(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let mut shown = "None";
+        for (typed, value) in [
+            ("21:9", "21:9 · 1280 × 548"),
+            ("2.39:1", "2.39:1 · 1280 × 536"),
+            ("640x361", "640 × 360"),
+            ("200×300", "200 × 300"),
+            ("16:9", "16:9 · 1280 × 720"),
+        ] {
+            let before = history_state(&app, cx);
+            open_crop_field(&app, cx);
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(sheet_shows(cx, "tc-crop-row", value), "{typed}");
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(history_state(&app, cx), before, "{typed} is one step");
+            assert!(sheet_shows(cx, "tc-crop-row", shown), "{typed}");
+            cx.simulate_keystrokes("ctrl-y");
+            shown = value;
+        }
+
+        set_crop(&app, cx, Some(CropAspect::WIDE));
+        let (from, to) = (on_picture(cx, 0.99, 0.99), on_picture(cx, 0.5, 0.5));
+        drag_crop(cx, from, to);
+        let small = history_state(&app, cx);
+        open_crop_field(&app, cx);
+        cx.simulate_keystrokes("enter");
+        assert!(app.read_with(cx, |a, _| a.inspector.field_edit.is_none()));
+        assert_eq!(
+            history_state(&app, cx),
+            small,
+            "nothing typed, nothing done"
+        );
+    }
+
+    #[gpui::test]
+    fn a_bad_ratio_or_size_is_refused_and_never_changed(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        let before = history_state(&app, cx);
+        for typed in [
+            "5:1", "16:", "1.234:1", "1281x720", "1280x721", "159x400", "400x100", "640x", "640",
+            "x",
+        ] {
+            open_crop_field(&app, cx);
+            cx.simulate_input(typed);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            let still_typed = app.read_with(cx, |a, _| {
+                assert!(a.has_export_compat_error(), "{typed}");
+                a.inspector.field_edit.as_ref().map(|ed| ed.text.clone())
+            });
+            assert_eq!(still_typed.as_deref(), Some(typed));
+            assert!(cx.debug_bounds("exp-notice-strip").is_some(), "{typed}");
+            assert_eq!(history_state(&app, cx), before, "{typed}");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("exp-notice-strip").is_none(), "{typed}");
+            assert!(sheet_shows(cx, "tc-crop-row", "1:1 · 720 × 720"), "{typed}");
+        }
+        cx.simulate_keystrokes("m");
+        assert_ne!(history_state(&app, cx), before, "the shortcuts are back");
+
+        let small = Crop::new((640, 360), CropAspect::Free).unwrap();
+        assert!(crop::typed_crop("4:1", small).is_ok());
+        assert!(
+            crop::typed_crop("1:4", small).is_err(),
+            "90 px is too thin for the encoders"
+        );
+    }
+
+    #[gpui::test]
+    fn a_typed_crop_is_in_place_before_the_press_that_ends_it(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        open_crop_field(&app, cx);
+        cx.simulate_input("640x360");
+        let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.625, 0.5));
+        drag_crop(cx, from, to);
+        let moved = CropRect {
+            x: 480,
+            y: 180,
+            width: 640,
+            height: 360,
+        };
+        assert_eq!(
+            history_state(&app, cx).2,
+            Some((CropAspect::Free, moved)),
+            "the drag moves the typed box"
+        );
+
+        open_crop_field(&app, cx);
+        cx.simulate_input("4:1");
+        let timeline = app.read_with(cx, |a, _| a.timeline_bounds.get().center());
+        cx.simulate_click(timeline, Default::default());
+        cx.run_until_parked();
+        assert!(sheet_shows(cx, "tc-crop-row", "4:1 · 1280 × 320"));
+
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        open_crop_field(&app, cx);
+        app.update(cx, |a, cx| {
+            a.export_adjust_unfolded = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = history_state(&app, cx);
+        cx.simulate_keystrokes("m");
+        assert_ne!(
+            history_state(&app, cx),
+            before,
+            "a field that folds away lets go of the keys"
+        );
+    }
+
     #[gpui::test]
     fn crop_row_and_its_folded_summary_fit_the_inspector(cx: &mut gpui::TestAppContext) {
         let (app, cx) = crop_editor(cx);
@@ -37825,17 +38053,27 @@ mod tests {
             a.export_speed = ExportSpeed::Half;
             a.strip_metadata = true;
         });
+        let custom = |typed| CropAspect::Ratio(CropRatio::parse(typed).unwrap());
         for sz in [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))] {
             cx.simulate_resize(sz);
-            for aspect in CropAspect::PRESETS {
+            for aspect in CropAspect::PRESETS
+                .into_iter()
+                .chain(["2.39:1", "1:2.39", "21:9"].map(custom))
+            {
                 app.update(cx, |a, cx| {
                     a.export_adjust_unfolded = true;
                     a.inspector.export_open_row = Some(SheetRow::Crop);
                     cx.notify();
                 });
                 set_crop(&app, cx, Some(aspect));
+                let last = if CropAspect::PRESETS.contains(&aspect) {
+                    "+".to_owned()
+                } else {
+                    aspect.label()
+                };
                 for (idx, label) in std::iter::once("Off".to_owned())
                     .chain(CropAspect::PRESETS.map(CropAspect::label))
+                    .chain([last])
                     .enumerate()
                 {
                     let sel: &'static str = Box::leak(format!("tc-crop-{idx}").into_boxed_str());
