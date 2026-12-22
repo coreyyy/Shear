@@ -304,7 +304,6 @@ mod win_impl {
         }
     }
 
-    /// The shell item a dialog opens in, or `None` when `dir` is not a folder that exists.
     fn start_folder_item(dir: &Path) -> Option<IShellItem> {
         let folder = HSTRING::from(dialog_start_folder(dir)?.as_path());
         // SAFETY: `folder` is a valid NUL-terminated UTF-16 path that outlives the parsing call.

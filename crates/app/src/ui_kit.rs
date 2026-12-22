@@ -466,7 +466,6 @@ pub fn sheet_row(theme: &Theme, row_h: f32, label: &'static str, control: impl I
     labeled_row(theme, row_h, SHEET_LABEL_WIDTH, label, control)
 }
 
-/// A row with a `label_w` wide label and a flexible control slot.
 #[must_use]
 pub fn labeled_row(
     theme: &Theme,
@@ -822,10 +821,10 @@ struct TooltipView {
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark;
+        let video_theme;
         let theme = if self.over_video {
-            dark = Theme::dark();
-            &dark
+            video_theme = Theme::over_video();
+            &video_theme
         } else {
             Theme::of(cx)
         };
@@ -854,7 +853,6 @@ pub fn tooltip(
     tooltip_view(label, shortcut, None, false)
 }
 
-/// A tooltip for controls drawn over video, which are dark in every theme.
 pub fn tooltip_over_video(
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
@@ -892,7 +890,6 @@ fn tooltip_view(
     }
 }
 
-/// The native Close caption button, for a titlebar that is `h_full` tall.
 #[must_use]
 pub fn window_close_button(theme: &Theme) -> Stateful<Div> {
     let hover_bg = theme.win_close_hover;

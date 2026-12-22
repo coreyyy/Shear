@@ -4095,8 +4095,7 @@ struct MergeQueueState {
     saved_order: Vec<u64>,
     /// Choosing the suggested output opens every clip to compare files, too slow for every frame.
     suggested_output: RefCell<Option<SuggestedMergeOutput>>,
-    /// Folder the suggested output goes in, set when the queue opens and by the export folder
-    /// setting. `None` is the first clip's.
+    /// Folder the suggested output goes in. `None` is the first clip's.
     output_dir: Option<PathBuf>,
 }
 
@@ -4501,9 +4500,8 @@ struct ShearApp {
     export_container: ContainerFormat,
     user_chose_container: bool,
     planned_export_path: Option<PathBuf>,
-    /// Folder of the last finished export.
     last_export_dir: Option<PathBuf>,
-    /// Folder suggested outputs go in, resolved from `settings`. `None` is beside the source.
+    /// Folder suggested outputs go in. `None` is beside the source.
     export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
     strip_metadata: bool,
@@ -4523,7 +4521,6 @@ struct ShearApp {
     force_close_confirmed: bool,
     is_automated_run: bool,
     prefs_path: PathBuf,
-    /// Changes go through `change_settings`.
     settings: Settings,
     settings_window: WeakEntity<SettingsWindow>,
     recent_files: Vec<PathBuf>,
@@ -5975,7 +5972,7 @@ impl ShearApp {
         }
     }
 
-    /// Reads the disk, so call it when the answer can change and never from render.
+    /// Reads the disk, so never call it from render.
     fn refresh_export_dir(&mut self) {
         self.export_dir = self
             .settings
@@ -5983,8 +5980,6 @@ impl ShearApp {
             .resolve(self.last_export_dir.as_deref());
     }
 
-    /// Applies a changed setting to the open file and merge queue, then saves it. Turning the
-    /// metadata default on or off leaves a running export's toggles alone.
     fn change_settings(&mut self, next: Settings, cx: &mut Context<Self>) {
         let previous = std::mem::replace(&mut self.settings, next);
         if self.settings.strip_metadata != previous.strip_metadata && self.active_export.is_none() {
@@ -6005,7 +6000,6 @@ impl ShearApp {
         self.persist_prefs();
     }
 
-    /// `system` is what Windows uses, which the System setting follows.
     fn apply_theme(&self, system: WindowAppearance, cx: &mut App) {
         Theme::resolve(self.settings.theme, system).apply(cx);
     }
@@ -17375,7 +17369,6 @@ impl ShearApp {
         )
     }
 
-    /// What a diagnostics report says about this session. The scale and size are the app window's.
     fn diagnostics_context(
         &self,
         dpi_scale_pct: Option<u32>,
@@ -20377,8 +20370,8 @@ fn extract_win32_hwnd(window: &Window) -> isize {
     }
 }
 
-/// Draws the window's native frame in the app's theme from now on. GPUI draws it in Windows' own
-/// theme, when the window opens and each time Windows changes, so both need answering.
+/// GPUI draws the native frame in Windows' own theme, when the window opens and each time Windows
+/// changes, so both need answering.
 fn keep_frame_in_theme<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
     let hwnd = extract_win32_hwnd(window);
     let sync = move |cx: &App| set_dark_frame(hwnd, Theme::of(cx).is_dark);

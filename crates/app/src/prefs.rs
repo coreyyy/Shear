@@ -10,7 +10,6 @@ pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 640.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 
-/// Which theme Shear uses. `System` follows Windows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeChoice {
     #[default]
@@ -18,6 +17,9 @@ pub enum ThemeChoice {
     Light,
     Dark,
 }
+
+/// What every version without a theme setting looked like.
+const THEME_BEFORE_THE_SETTING: ThemeChoice = ThemeChoice::Dark;
 
 impl ThemeChoice {
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
@@ -47,7 +49,6 @@ impl ThemeChoice {
     }
 }
 
-/// How far the jump keys and buttons move the playhead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JumpStep {
     One,
@@ -93,7 +94,6 @@ impl JumpStep {
     }
 }
 
-/// Where suggested exports go. A path the user picks by hand for one file still wins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ExportFolder {
     #[default]
@@ -111,7 +111,6 @@ impl ExportFolder {
         }
     }
 
-    /// `path` is the fixed folder. A "fixed" with no folder reads as an unknown name.
     fn from_name(name: &str, path: String) -> Self {
         match name {
             "next_to_source" => Self::NextToSource,
@@ -120,8 +119,6 @@ impl ExportFolder {
         }
     }
 
-    /// The folder suggested exports go in, or `None` for beside the source. This reads the disk:
-    /// a fixed folder that is gone falls back to the source's.
     #[must_use]
     pub fn resolve(&self, last_used: Option<&Path>) -> Option<PathBuf> {
         match self {
@@ -132,12 +129,10 @@ impl ExportFolder {
     }
 }
 
-/// What the settings window edits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub theme: ThemeChoice,
     pub export_folder: ExportFolder,
-    /// Whether each file and merge starts with its metadata toggle on.
     pub strip_metadata: bool,
     pub jump_step: JumpStep,
 }
@@ -202,7 +197,6 @@ impl UserPrefs {
         }
     }
 
-    /// The preferences a diagnostics report shows. It names the export folder's mode, never a path.
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
@@ -254,10 +248,8 @@ impl UserPrefs {
         parser.expect_byte(b'{')?;
         parser.skip_ws();
 
-        // A file without a theme is from a version that was always dark, so it stays dark. A new
-        // install has no file and follows Windows.
         let mut prefs = Self::default();
-        prefs.settings.theme = ThemeChoice::Dark;
+        prefs.settings.theme = THEME_BEFORE_THE_SETTING;
         if parser.peek() == Some(b'}') {
             parser.pos += 1;
             parser.skip_ws();
@@ -286,12 +278,12 @@ impl UserPrefs {
                 "last_export_dir" => prefs.last_export_dir = Some(parser.parse_string()?.into()),
                 "strip_metadata" => prefs.settings.strip_metadata = parser.parse_bool()?,
                 "theme" => {
-                    prefs.settings.theme = ThemeChoice::from_name(&parser.parse_choice()?);
+                    prefs.settings.theme = ThemeChoice::from_name(&parser.parse_name_or_skip()?);
                 }
                 "jump_step" => {
-                    prefs.settings.jump_step = JumpStep::from_name(&parser.parse_choice()?);
+                    prefs.settings.jump_step = JumpStep::from_name(&parser.parse_name_or_skip()?);
                 }
-                "export_folder" => export_folder = parser.parse_choice()?,
+                "export_folder" => export_folder = parser.parse_name_or_skip()?,
                 "export_folder_path" => export_folder_path = parser.parse_string()?,
                 _ => parser.skip_value(0)?,
             }
@@ -485,9 +477,7 @@ impl<'a> JsonParser<'a> {
         Err("unterminated JSON string")
     }
 
-    /// The name of a choice. A value that is not a string reads as an unknown name, so it costs
-    /// that one choice and not the file.
-    fn parse_choice(&mut self) -> Result<String, &'static str> {
+    fn parse_name_or_skip(&mut self) -> Result<String, &'static str> {
         if self.peek() == Some(b'"') {
             return self.parse_string();
         }

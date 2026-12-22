@@ -238,8 +238,7 @@ fn seconds_in(track: Bounds<Pixels>, x: Pixels, duration_sec: f64) -> f64 {
 
 impl Render for PlayerBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Over video, which looks the same in every theme.
-        let theme = Theme::dark();
+        let theme = Theme::over_video();
         let Some(app) = self.app.upgrade() else {
             return div().id("player-bar-root").size_full();
         };

@@ -1,7 +1,4 @@
-//! The settings window, opened from the titlebar's gear.
-//!
-//! It is a window of its own because the native video covers anything GPUI draws over it. It
-//! shows the editor's settings and changes them only through `ShearApp::change_settings`.
+//! It is a window of its own because the native video covers anything GPUI draws over it.
 
 use std::path::{Path, PathBuf};
 
@@ -27,7 +24,6 @@ use crate::{
 };
 
 const WINDOW_WIDTH: f32 = 460.0;
-/// The height that shows every shortcut without scrolling.
 const WINDOW_HEIGHT: f32 =
     Theme::TITLEBAR_HEIGHT + Theme::INSPECTOR_NAV_HEIGHT + shortcuts_height() + FOOTER_HEIGHT;
 const FOOTER_HEIGHT: f32 = 44.0;
@@ -35,6 +31,8 @@ const PAD_X: f32 = 16.0;
 const LABEL_WIDTH: f32 = 104.0;
 const ROW_HEIGHT: f32 = 32.0;
 const CONTROL_WIDTH: f32 = WINDOW_WIDTH - 2.0 * PAD_X - LABEL_WIDTH - SHEET_COL_GAP;
+/// Border, padding, icon, "Change" and the gaps between them.
+const FOLDER_ROW_CHROME: f32 = 100.0;
 
 const LIST_PADDING: f32 = 8.0;
 const LIST_ROW_HEIGHT: f32 = 20.0;
@@ -156,7 +154,6 @@ pub enum SettingsTab {
     Shortcuts,
 }
 
-/// The export folder choices. Which folder "Choose…" means comes from the folder picker.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FolderChoice {
     LastUsed,
@@ -182,7 +179,6 @@ struct FooterStatus {
 pub struct SettingsWindow {
     app: WeakEntity<ShearApp>,
     app_window: AnyWindowHandle,
-    /// `None` while the window is opening.
     window: Option<AnyWindowHandle>,
     app_window_closed: Option<Subscription>,
     focus: FocusHandle,
@@ -192,7 +188,6 @@ pub struct SettingsWindow {
     status: Option<FooterStatus>,
 }
 
-/// Centers the window on the app window and keeps all of it on `screen`, shorter if need be.
 fn settings_bounds(app: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     let size = size(
         px(WINDOW_WIDTH).min(screen.size.width),
@@ -209,8 +204,6 @@ fn settings_bounds(app: Bounds<Pixels>, screen: Bounds<Pixels>) -> Bounds<Pixels
 }
 
 impl ShearApp {
-    /// Opens the settings window on `tab`. If it is open already, it switches tab and comes to
-    /// the front.
     pub(crate) fn open_settings(
         &mut self,
         tab: SettingsTab,
@@ -494,8 +487,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let full = dir.display().to_string();
-        // Border, padding, icon, "Change" and the gaps between them.
-        let text_w = px(CONTROL_WIDTH - 100.0);
+        let text_w = px(CONTROL_WIDTH - FOLDER_ROW_CHROME);
         let shown = fit_tail_path_to_width(
             window,
             TextSpec::new(&theme.font_mono, px(Theme::TEXT_SM), FontWeight::NORMAL),
@@ -852,7 +844,6 @@ mod tests {
         opened(app, cx)
     }
 
-    /// The settings window the app has open.
     fn opened(app: &Entity<ShearApp>, cx: &mut VisualTestContext) -> VisualTestContext {
         cx.run_until_parked();
         let window = view(app, cx)
@@ -1123,7 +1114,6 @@ mod tests {
         assert!(window.debug_bounds("settings-folder").is_some());
         assert!(window.debug_bounds("settings-folder-missing").is_none());
 
-        // An export records its folder in every mode, and a hand-picked file still wins.
         app.update(cx, |app, _| {
             app.record_export_dir(&[source_dir.join("done.mp4")]);
             assert_eq!(app.last_export_dir.as_deref(), Some(source_dir.as_path()));
@@ -1134,7 +1124,6 @@ mod tests {
         });
         assert_eq!(planned(cx), last);
 
-        // Opening a file notices a folder that is gone.
         std::fs::remove_dir(&fixed).unwrap();
         app.update(cx, |app, _| app.open_media(clip.clone()));
         assert_eq!(planned(cx), source_dir);
@@ -1199,7 +1188,6 @@ mod tests {
             }
             cx.run_until_parked();
         };
-        // Two tabs, three themes, then the first jump step.
         press(&mut window, "tab tab tab tab enter");
         assert_eq!(settings(&app, cx).theme, ThemeChoice::Light);
         press(&mut window, "tab tab space");

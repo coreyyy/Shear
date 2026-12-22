@@ -124,7 +124,6 @@ mod win_impl {
             .collect()
     }
 
-    /// An unnamed `uxtheme.dll` export, or `None` on Windows versions without it.
     fn uxtheme_export(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {
         // SAFETY: Probes already-loaded `uxtheme.dll` first, falling back to System32-only
         // `LoadLibraryExW` to avoid DLL search-order hijacking; intentionally kept loaded for
@@ -144,7 +143,6 @@ mod win_impl {
         }
     }
 
-    /// Sets the process's preferred app mode and returns the previous one.
     pub(super) fn swap_preferred_app_mode(mode: i32) -> Option<i32> {
         let raw_fn = uxtheme_export(UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE)?;
         // SAFETY: On Windows 10 1903+ / Windows 11, uxtheme ordinal 135 is
@@ -442,7 +440,7 @@ mod tests {
 
         set_menu_theme(true);
         let Some(mode) = swap_preferred_app_mode(DARK) else {
-            return; // This Windows version has no app mode to set.
+            return;
         };
         assert_eq!(mode, DARK);
         set_menu_theme(false);

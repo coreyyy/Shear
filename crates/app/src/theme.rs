@@ -40,9 +40,7 @@ pub struct Theme {
     // Interactive washes & hairlines
     pub element_hover: Hsla,
     pub element_active: Hsla,
-    /// Fill of a hovered `surface_card` control.
     pub card_hover: Hsla,
-    /// Fill of a hovered list card that rests almost flush with the surface.
     pub quiet_card_hover: Hsla,
     pub border_faint: Hsla,
     pub border: Hsla,
@@ -51,15 +49,12 @@ pub struct Theme {
     pub control_outline: Hsla,
     pub track: Hsla,
 
-    // Timeline waveform and washes
     pub wave_center: Hsla,
     pub waveform_active: Hsla,
     pub waveform_idle: Hsla,
     pub waveform_peak_active: Hsla,
     pub waveform_peak_idle: Hsla,
-    /// Laid over the active clip.
     pub trim_wash: Hsla,
-    /// Veils the footage outside the kept clips.
     pub discard_mask: Hsla,
 
     // Text hierarchy
@@ -155,7 +150,6 @@ impl Theme {
         cx.global::<Self>()
     }
 
-    /// The theme for a setting, where `system` is what Windows uses.
     #[must_use]
     pub fn resolve(choice: ThemeChoice, system: WindowAppearance) -> Self {
         let dark = match choice {
@@ -169,24 +163,21 @@ impl Theme {
         if dark { Self::dark() } else { Self::light() }
     }
 
-    /// Redraws every window in this theme. Native menus opened from now on use it too.
     pub fn apply(self, cx: &mut App) {
         set_menu_theme(self.is_dark);
         cx.set_global(self);
         cx.refresh_windows();
     }
 
-    /// White on dark, black on light.
     #[must_use]
     pub fn ink(&self, alpha: f32) -> Hsla {
         hsla(0.0, 0.0, if self.is_dark { 1.0 } else { 0.0 }, alpha)
     }
 
-    /// Shadow color. `alpha` is the dark theme's; on light the same shadow is far stronger.
     #[must_use]
-    pub fn shade(&self, alpha: f32) -> Hsla {
+    pub fn shade(&self, alpha_on_dark: f32) -> Hsla {
         let strength = if self.is_dark { 1.0 } else { 0.3 };
-        hsla(0.0, 0.0, 0.0, alpha * strength)
+        hsla(0.0, 0.0, 0.0, alpha_on_dark * strength)
     }
 
     #[must_use]
@@ -194,6 +185,11 @@ impl Theme {
         // Opaque preserves DirectWrite ClearType subpixel rendering on Windows 11 and avoids
         // occluded DWM backdrop composition cost behind the chrome.
         WindowBackgroundAppearance::Opaque
+    }
+
+    #[must_use]
+    pub fn over_video() -> Self {
+        Self::dark()
     }
 
     #[must_use]
@@ -602,7 +598,6 @@ mod tests {
     #[test]
     fn states_drawn_with_ink_shadow_or_a_tint_show_in_both_themes() {
         for t in [Theme::dark(), Theme::light()] {
-            // A hovered row, a selected segment on its track, and a hovered card.
             for (state, rest) in [
                 (t.surface.blend(t.element_hover), t.surface),
                 (t.surface_raised, t.input_bg),
@@ -616,7 +611,6 @@ mod tests {
                 assert!(contrast(surface.blend(halo), surface) >= 7.0);
                 assert!(contrast(surface.blend(t.ring), surface) >= 3.0);
             }
-            // Tinted text sits on its own hue or, in a clip's chip, on any footage.
             for (text, tint) in [
                 (t.danger_muted, t.danger.opacity(0.11)),
                 (t.warning_muted, t.warning.opacity(0.28)),
@@ -666,7 +660,6 @@ mod tests {
             assert!(contrast(t.switch_on, t.input_bg) >= 4.5);
             assert!(contrast(t.switch_knob_on, t.switch_on) >= 3.0);
             assert!(contrast(t.switch_knob_off, t.input_bg) >= 3.0);
-            // Monochrome switch: a light track with a dark knob, or the reverse on light.
             assert_eq!(rel_lum(t.switch_knob_on) < rel_lum(t.switch_on), t.is_dark);
             assert_eq!(rel_lum(t.text) > rel_lum(t.surface), t.is_dark);
             assert!(contrast(t.on_danger, t.danger_strong) >= 4.5);
