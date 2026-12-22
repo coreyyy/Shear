@@ -15,7 +15,7 @@ use shear_win_platform::dialogs::{choose_folder_dialog, reveal_in_explorer};
 use shear_win_platform::window::set_window_owner;
 
 use crate::icons::{Glyph, icon};
-use crate::prefs::{ExportFolder, JumpStep, Settings};
+use crate::prefs::{ExportFolder, JumpStep, Settings, ThemeChoice};
 use crate::theme::Theme;
 use crate::ui_kit::{
     ButtonStyle, SHEET_COL_GAP, SegChoice, button, inspector_scroll_chrome, kbd, labeled_row,
@@ -23,7 +23,7 @@ use crate::ui_kit::{
 };
 use crate::{
     ShearApp, TextSpec, apply_window_icon, diagnostics, extract_win32_hwnd, file_display_name,
-    fit_tail_path_to_width, run_on_sta_thread,
+    fit_tail_path_to_width, keep_frame_in_theme, run_on_sta_thread,
 };
 
 const WINDOW_WIDTH: f32 = 460.0;
@@ -285,6 +285,7 @@ impl SettingsWindow {
         let this = window.window_handle();
         self.window = Some(this);
         window.focus(&self.focus, cx);
+        keep_frame_in_theme(window, cx);
         // Shear quits when its last window closes, so this one must not stay behind.
         let app_window = self.app_window.window_id();
         self.app_window_closed = Some(cx.on_window_closed(move |cx, closed| {
@@ -301,7 +302,7 @@ impl SettingsWindow {
         let _ = self.app.update(cx, |app, cx| {
             let mut next = app.settings.clone();
             edit(&mut next);
-            app.change_settings(next);
+            app.change_settings(next, cx);
             cx.notify();
         });
         cx.notify();
@@ -398,6 +399,21 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let focus_ring = theme.focus_ring_shadows();
+        let theme_choice = segmented_choice(
+            "set-theme",
+            theme,
+            24.0,
+            2.0,
+            Theme::TEXT_SM,
+            false,
+            &focus_ring,
+            ThemeChoice::ALL
+                .map(|choice| SegChoice::new(choice, choice.label()))
+                .into(),
+            Some(settings.theme),
+            cx,
+            |this, choice, _, cx| this.change(cx, |s| s.theme = choice),
+        );
         let jump_step = segmented_choice(
             "set-jump",
             theme,
@@ -456,6 +472,7 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(20.0))
+            .child(section("Appearance").child(row("Theme", theme_choice)))
             .child(section("Playback").child(row("Jump step", jump_step)))
             .child(
                 section("Export")
@@ -817,7 +834,10 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{
+        Entity, KeyUpEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext,
+        WindowAppearance,
+    };
 
     use super::*;
     use crate::prefs::UserPrefs;
@@ -969,6 +989,32 @@ mod tests {
         let fitted = settings_bounds(app, short);
         assert_eq!(fitted.size.height, px(600.0));
         assert_eq!(fitted.right(), short.right());
+    }
+
+    #[gpui::test]
+    fn the_theme_follows_the_choice_and_windows_only_on_system(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let mut window = open(&app, SettingsTab::General, cx);
+        let is_dark = |cx: &mut VisualTestContext| cx.read_global::<Theme, _>(|t, _| t.is_dark);
+        let windows_turns = |cx: &mut VisualTestContext, appearance| {
+            app.update(cx, |app, cx| app.apply_theme(appearance, cx));
+            cx.run_until_parked();
+        };
+        windows_turns(cx, WindowAppearance::Light);
+        assert!(is_dark(cx), "Dark stays dark on a light Windows");
+
+        click(&mut window, "set-theme-1");
+        assert!(!is_dark(cx));
+        windows_turns(cx, WindowAppearance::Dark);
+        assert!(!is_dark(cx), "Light stays light on a dark Windows");
+
+        // The test platform reports a light system.
+        click(&mut window, "set-theme-2");
+        assert!(is_dark(cx));
+        click(&mut window, "set-theme-0");
+        assert!(!is_dark(cx));
+        windows_turns(cx, WindowAppearance::Dark);
+        assert!(is_dark(cx));
     }
 
     #[gpui::test]
@@ -1153,8 +1199,10 @@ mod tests {
             }
             cx.run_until_parked();
         };
-        // Two tabs, then the first jump step.
-        press(&mut window, "tab tab tab space");
+        // Two tabs, three themes, then the first jump step.
+        press(&mut window, "tab tab tab tab enter");
+        assert_eq!(settings(&app, cx).theme, ThemeChoice::Light);
+        press(&mut window, "tab tab space");
         assert_eq!(settings(&app, cx).jump_step, JumpStep::One);
         press(&mut window, "tab tab enter");
         assert_eq!(settings(&app, cx).jump_step, JumpStep::Ten);
@@ -1176,6 +1224,7 @@ mod tests {
             app.prefs_path.clone_from(&file);
         });
         let mut window = open(&app, SettingsTab::General, cx);
+        click(&mut window, "set-theme-1");
         click(&mut window, "set-jump-2");
         click(&mut window, "settings-strip-row");
         click(&mut window, "set-folder-1");
@@ -1183,6 +1232,7 @@ mod tests {
         assert_eq!(
             saved.settings,
             Settings {
+                theme: ThemeChoice::Light,
                 export_folder: ExportFolder::NextToSource,
                 strip_metadata: true,
                 jump_step: JumpStep::Ten,

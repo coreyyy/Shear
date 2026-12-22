@@ -26,8 +26,8 @@ use gpui::{
     ExternalPaths, FocusHandle, Focusable, FontWeight, HoverListenerMode, Hsla, Image, ImageFormat,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
     Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, TextRun, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, img,
-    point, prelude::*, px, size, transparent_black,
+    WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas,
+    div, font, img, point, prelude::*, px, size, transparent_black,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shear_domain::{
@@ -83,6 +83,7 @@ use shear_win_platform::ipc::{
     DEFAULT_IPC_PIPE_NAME, IpcServer, bring_to_front, try_send_to_running_instance,
 };
 use shear_win_platform::taskbar::TaskbarProgress;
+use shear_win_platform::window::set_dark_frame;
 
 use crate::icons::{Glyph, icon, icon_tinted};
 use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
@@ -4642,6 +4643,12 @@ impl ShearApp {
         })
         .detach();
 
+        keep_frame_in_theme(window, cx);
+        cx.observe_window_appearance(window, |view, window, cx| {
+            view.apply_theme(window.appearance(), cx);
+        })
+        .detach();
+
         let weak_self = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak_self
@@ -5978,7 +5985,7 @@ impl ShearApp {
 
     /// Applies a changed setting to the open file and merge queue, then saves it. Turning the
     /// metadata default on or off leaves a running export's toggles alone.
-    fn change_settings(&mut self, next: Settings) {
+    fn change_settings(&mut self, next: Settings, cx: &mut Context<Self>) {
         let previous = std::mem::replace(&mut self.settings, next);
         if self.settings.strip_metadata != previous.strip_metadata && self.active_export.is_none() {
             self.set_strip_metadata(self.settings.strip_metadata);
@@ -5992,7 +5999,15 @@ impl ShearApp {
                 queue.set_output_dir(self.export_dir.clone());
             }
         }
+        if self.settings.theme != previous.theme {
+            self.apply_theme(cx.window_appearance(), cx);
+        }
         self.persist_prefs();
+    }
+
+    /// `system` is what Windows uses, which the System setting follows.
+    fn apply_theme(&self, system: WindowAppearance, cx: &mut App) {
+        Theme::resolve(self.settings.theme, system).apply(cx);
     }
 
     fn record_recent_file(&mut self, path: PathBuf) {
@@ -12381,7 +12396,7 @@ impl ShearApp {
                 })
         };
 
-        let row_hover_bg = theme.surface_raised;
+        let row_hover_bg = theme.card_hover;
         let row_press_bg = theme.element_active;
         let row_hover_border = theme.border_strong;
         let change_hover_bg = theme.element_hover;
@@ -12421,7 +12436,7 @@ impl ShearApp {
                 let insert_bottom = active_drag.is_some_and(|(from, to)| to == idx && to > from);
                 let can_up = idx > 0 && !exporting;
                 let can_down = idx + 1 < clip_count && !exporting;
-                let card_hover = theme.surface_card.opacity(0.85);
+                let card_hover = theme.quiet_card_hover;
                 let card_press = theme.element_active;
                 let card_hover_border = theme.border;
                 let btn_hover = theme.element_hover;
@@ -17960,9 +17975,9 @@ impl ShearApp {
                                     )
                                 } else if show_deck_align {
                                     let align_bg = theme.warning.opacity(0.14);
-                                    let align_border = theme.warning.opacity(0.52);
+                                    let align_border = theme.warning_outline;
                                     let align_hover_bg = theme.warning.opacity(0.22);
-                                    let align_hover_border = theme.warning.opacity(0.68);
+                                    let align_hover_border = theme.warning_outline_hover;
                                     let align_press_bg = theme.warning.opacity(0.28);
                                     let align_focus = focus_ring.clone();
                                     row.child(
@@ -20362,6 +20377,18 @@ fn extract_win32_hwnd(window: &Window) -> isize {
     }
 }
 
+/// Draws the window's native frame in the app's theme from now on. GPUI draws it in Windows' own
+/// theme, when the window opens and each time Windows changes, so both need answering.
+fn keep_frame_in_theme<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
+    let hwnd = extract_win32_hwnd(window);
+    let sync = move |cx: &App| set_dark_frame(hwnd, Theme::of(cx).is_dark);
+    sync(cx);
+    cx.observe_global_in::<Theme>(window, move |_, _, cx| sync(cx))
+        .detach();
+    cx.observe_window_appearance(window, move |_, _, cx| sync(cx))
+        .detach();
+}
+
 #[cfg(windows)]
 fn apply_window_icon(hwnd_raw: isize) {
     use std::ffi::c_void;
@@ -21312,7 +21339,7 @@ fn render_empty_caliper_emblem(theme: &Theme) -> Div {
                                 .w(px(2.0))
                                 .h(px(h))
                                 .rounded_full()
-                                .bg(theme.waveform_idle())
+                                .bg(theme.waveform_idle)
                         })),
                 )
                 .child(trim_handle()),
@@ -21464,7 +21491,7 @@ fn main() {
 
     app.run(move |cx: &mut App| {
         theme::register_fonts(cx);
-        Theme::install_default(cx);
+        Theme::resolve(prefs.settings.theme, cx.window_appearance()).apply(cx);
 
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let opts = WindowOptions {
@@ -21506,6 +21533,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefs::ThemeChoice;
     use shear_domain::{MergeAudioStream, MergeVideoStream, VideoPicture};
     use shear_domain::{StreamInfo, Timebase, check_export_compatibility};
 
@@ -25885,13 +25913,15 @@ mod tests {
     pub(crate) fn test_editor(
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<ShearApp>, &mut gpui::VisualTestContext) {
-        cx.update(Theme::install_default);
+        cx.update(|cx| Theme::dark().apply(cx));
         let bin = resolve_media_bin_dir().unwrap_or_default();
         if shear_media::has_ffmpeg_sdk() {
             shear_media::init_media_runtime(&bin).unwrap();
         }
         cx.add_window_view(|window, cx| {
-            let mut app = ShearApp::new(window, cx, &bin, None, vec![], UserPrefs::default());
+            let mut prefs = UserPrefs::default();
+            prefs.settings.theme = ThemeChoice::Dark;
+            let mut app = ShearApp::new(window, cx, &bin, None, vec![], prefs);
             let mut media = vfr_fixture();
             media.path = PathBuf::from("clip.mp4");
             let mut history = UndoStack::new(EditSnapshot::initial_for_media(&media.index), 128);

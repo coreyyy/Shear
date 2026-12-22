@@ -20,7 +20,7 @@ use gpui::{
 use crate::icons::{Glyph, icon};
 use crate::theme::Theme;
 use crate::timeline::{TimelinePalette, render_seek_track_canvas};
-use crate::ui_kit::{format_timecode, tooltip};
+use crate::ui_kit::{format_timecode, tooltip_over_video};
 use crate::{ShearApp, step_volume_from_scroll};
 
 /// The bar strip, sized for viewing from a distance: a control row above a seek row.
@@ -238,7 +238,8 @@ fn seconds_in(track: Bounds<Pixels>, x: Pixels, duration_sec: f64) -> f64 {
 
 impl Render for PlayerBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx).clone();
+        // Over video, which looks the same in every theme.
+        let theme = Theme::dark();
         let Some(app) = self.app.upgrade() else {
             return div().id("player-bar-root").size_full();
         };
@@ -495,7 +496,10 @@ impl Render for PlayerBar {
                                                 ctl.audition_loop,
                                                 true,
                                             )
-                                            .tooltip(tooltip("Loop kept clips", Some("\\")))
+                                            .tooltip(tooltip_over_video(
+                                                "Loop kept clips",
+                                                Some("\\"),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.act(cx, ShearApp::toggle_audition_loop);
@@ -510,7 +514,7 @@ impl Render for PlayerBar {
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip(
+                                            .tooltip(tooltip_over_video(
                                                 "Previous pin or cut",
                                                 Some("Shift ←"),
                                             ))
@@ -528,7 +532,7 @@ impl Render for PlayerBar {
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip(
+                                            .tooltip(tooltip_over_video(
                                                 format!("Back {jump_step}"),
                                                 Some("Alt ←"),
                                             ))
@@ -555,7 +559,7 @@ impl Render for PlayerBar {
                                                 .cursor_pointer()
                                                 .tab_index(0)
                                                 .hover(move |s| s.bg(play_hover))
-                                                .tooltip(tooltip(
+                                                .tooltip(tooltip_over_video(
                                                     if is_paused { "Play" } else { "Pause" },
                                                     Some("Space"),
                                                 ))
@@ -580,7 +584,7 @@ impl Render for PlayerBar {
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip(
+                                            .tooltip(tooltip_over_video(
                                                 format!("Forward {jump_step}"),
                                                 Some("Alt →"),
                                             ))
@@ -598,7 +602,10 @@ impl Render for PlayerBar {
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip("Next pin or cut", Some("Shift →")))
+                                            .tooltip(tooltip_over_video(
+                                                "Next pin or cut",
+                                                Some("Shift →"),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.act(cx, |a| a.jump_to_adjacent_nav(true));
@@ -613,7 +620,7 @@ impl Render for PlayerBar {
                                                 ctl.previewing,
                                                 ctl.can_preview,
                                             )
-                                            .tooltip(tooltip(
+                                            .tooltip(tooltip_over_video(
                                                 if ctl.previewing {
                                                     "Stop export preview"
                                                 } else {
@@ -658,7 +665,10 @@ impl Render for PlayerBar {
                                                 .font_family(theme.font_mono.clone())
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .tooltip(tooltip("Playback speed", Some("< >")))
+                                                .tooltip(tooltip_over_video(
+                                                    "Playback speed",
+                                                    Some("< >"),
+                                                ))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.act(cx, ShearApp::cycle_playback_speed);
                                                 }))
@@ -691,7 +701,10 @@ impl Render for PlayerBar {
                                                 true,
                                                 true,
                                             )
-                                            .tooltip(tooltip("Exit full screen", Some("Esc")))
+                                            .tooltip(tooltip_over_video(
+                                                "Exit full screen",
+                                                Some("Esc"),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.with_app(cx, |a, cx| {
@@ -724,7 +737,7 @@ impl Render for PlayerBar {
                                                 ctl.muted,
                                                 true,
                                             )
-                                            .tooltip(tooltip(
+                                            .tooltip(tooltip_over_video(
                                                 if ctl.muted { "Unmute" } else { "Mute" },
                                                 None,
                                             ))

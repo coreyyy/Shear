@@ -82,7 +82,7 @@ fn button_base(
         }
         ButtonStyle::Secondary => {
             let fg = theme.text;
-            let hover_bg = theme.surface_raised;
+            let hover_bg = theme.card_hover;
             let hover_border = theme.border_strong;
             let press_bg = theme.element_active;
             (
@@ -817,11 +817,18 @@ struct TooltipView {
     label: SharedString,
     shortcut: Option<SharedString>,
     max_width: Option<f32>,
+    over_video: bool,
 }
 
 impl Render for TooltipView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(cx);
+        let dark;
+        let theme = if self.over_video {
+            dark = Theme::dark();
+            &dark
+        } else {
+            Theme::of(cx)
+        };
         // Transparent pointer-clearance offset so the visible pill clears the cursor tip while
         // staying strictly inside GPUI-safe Row 2 Right and Row 3 Bottom Deck regions.
         div()
@@ -844,18 +851,15 @@ pub fn tooltip(
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let label = label.into();
-    let shortcut = shortcut.map(SharedString::from);
-    move |_window: &mut Window, cx: &mut App| {
-        let label = label.clone();
-        let shortcut = shortcut.clone();
-        cx.new(move |_| TooltipView {
-            label,
-            shortcut,
-            max_width: None,
-        })
-        .into()
-    }
+    tooltip_view(label, shortcut, None, false)
+}
+
+/// A tooltip for controls drawn over video, which are dark in every theme.
+pub fn tooltip_over_video(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_view(label, shortcut, None, true)
 }
 
 /// Builds an Inspector-bounded GPUI `.tooltip(...)` closure for Row 2 Right controls whose width
@@ -863,6 +867,15 @@ pub fn tooltip(
 pub fn inspector_tooltip(
     label: impl Into<SharedString>,
     shortcut: Option<&'static str>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip_view(label, shortcut, Some(INSPECTOR_TOOLTIP_MAX_WIDTH), false)
+}
+
+fn tooltip_view(
+    label: impl Into<SharedString>,
+    shortcut: Option<&'static str>,
+    max_width: Option<f32>,
+    over_video: bool,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let label = label.into();
     let shortcut = shortcut.map(SharedString::from);
@@ -872,7 +885,8 @@ pub fn inspector_tooltip(
         cx.new(move |_| TooltipView {
             label,
             shortcut,
-            max_width: Some(INSPECTOR_TOOLTIP_MAX_WIDTH),
+            max_width,
+            over_video,
         })
         .into()
     }

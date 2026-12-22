@@ -10,6 +10,43 @@ pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 640.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 
+/// Which theme Shear uses. `System` follows Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.name() == name)
+            .unwrap_or_default()
+    }
+}
+
 /// How far the jump keys and buttons move the playhead.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JumpStep {
@@ -98,6 +135,7 @@ impl ExportFolder {
 /// What the settings window edits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
+    pub theme: ThemeChoice,
     pub export_folder: ExportFolder,
     /// Whether each file and merge starts with its metadata toggle on.
     pub strip_metadata: bool,
@@ -168,13 +206,14 @@ impl UserPrefs {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0} export_folder={} \
-             strip_metadata={} jump_step={}",
+            "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0} theme={} \
+             export_folder={} strip_metadata={} jump_step={}",
             self.volume,
             self.muted,
             self.inspector_open,
             self.window_width,
             self.window_height,
+            self.settings.theme.name(),
             self.settings.export_folder.name(),
             self.settings.strip_metadata,
             self.settings.jump_step.name()
@@ -185,13 +224,14 @@ impl UserPrefs {
     pub fn to_json(&self) -> String {
         let p = self.clone().clamped();
         let mut out = format!(
-            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {},\n  \"strip_metadata\": {},\n  \"jump_step\": \"{}\",\n  \"export_folder\": \"{}\"",
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {},\n  \"theme\": \"{}\",\n  \"strip_metadata\": {},\n  \"jump_step\": \"{}\",\n  \"export_folder\": \"{}\"",
             p.volume,
             p.muted,
             p.window_width,
             p.window_height,
             p.inspector_open,
             p.snap_to_keyframes,
+            p.settings.theme.name(),
             p.settings.strip_metadata,
             p.settings.jump_step.name(),
             p.settings.export_folder.name()
@@ -214,7 +254,10 @@ impl UserPrefs {
         parser.expect_byte(b'{')?;
         parser.skip_ws();
 
+        // A file without a theme is from a version that was always dark, so it stays dark. A new
+        // install has no file and follows Windows.
         let mut prefs = Self::default();
+        prefs.settings.theme = ThemeChoice::Dark;
         if parser.peek() == Some(b'}') {
             parser.pos += 1;
             parser.skip_ws();
@@ -242,6 +285,9 @@ impl UserPrefs {
                 "snap_to_keyframes" => prefs.snap_to_keyframes = parser.parse_bool()?,
                 "last_export_dir" => prefs.last_export_dir = Some(parser.parse_string()?.into()),
                 "strip_metadata" => prefs.settings.strip_metadata = parser.parse_bool()?,
+                "theme" => {
+                    prefs.settings.theme = ThemeChoice::from_name(&parser.parse_choice()?);
+                }
                 "jump_step" => {
                     prefs.settings.jump_step = JumpStep::from_name(&parser.parse_choice()?);
                 }
@@ -596,6 +642,7 @@ mod tests {
             snap_to_keyframes: true,
             last_export_dir: None,
             settings: Settings {
+                theme: ThemeChoice::Light,
                 export_folder: ExportFolder::NextToSource,
                 strip_metadata: true,
                 jump_step: JumpStep::Ten,
@@ -678,10 +725,31 @@ mod tests {
                 inspector_open: false,
                 snap_to_keyframes: false,
                 last_export_dir: None,
-                settings: Settings::default(),
+                settings: Settings {
+                    theme: ThemeChoice::Dark,
+                    ..Settings::default()
+                },
             }
         );
-        assert_eq!(UserPrefs::from_json("{}").unwrap(), UserPrefs::default());
+    }
+
+    #[test]
+    fn a_new_install_follows_windows_and_an_older_file_stays_dark() {
+        let new_install = UserPrefs::load_from_path(Path::new("no-such-prefs.json"));
+        assert_eq!(new_install.settings.theme, ThemeChoice::System);
+        for older in ["{}", r#"{"volume": 0.35, "muted": true}"#] {
+            let prefs = UserPrefs::from_json(older).unwrap();
+            assert_eq!(prefs.settings.theme, ThemeChoice::Dark, "{older}");
+        }
+        for (raw, theme) in [
+            (r#"{"theme": "system"}"#, ThemeChoice::System),
+            (r#"{"theme": "light"}"#, ThemeChoice::Light),
+            (r#"{"theme": "dark"}"#, ThemeChoice::Dark),
+            (r#"{"theme": "sepia"}"#, ThemeChoice::System),
+        ] {
+            let prefs = UserPrefs::from_json(raw).unwrap();
+            assert_eq!(prefs.settings.theme, theme, "{raw}");
+        }
     }
 
     #[test]
@@ -747,6 +815,7 @@ mod tests {
     #[test]
     fn a_bad_choice_costs_only_itself() {
         let raw = r#"{
+            "theme": "system",
             "jump_step": "30",
             "export_folder": "somewhere",
             "strip_metadata": true,
@@ -762,7 +831,8 @@ mod tests {
             }
         );
 
-        let wrong_types = r#"{"jump_step": [10], "export_folder": null, "volume": 0.35}"#;
+        let wrong_types =
+            r#"{"theme": 1, "jump_step": [10], "export_folder": null, "volume": 0.35}"#;
         let parsed = UserPrefs::from_json(wrong_types).expect("so do values of another type");
         assert_eq!(parsed.volume, 0.35);
         assert_eq!(parsed.settings, Settings::default());
@@ -802,6 +872,7 @@ mod tests {
         let prefs = UserPrefs {
             last_export_dir: Some(r"C:\Users\alice\Renders".into()),
             settings: Settings {
+                theme: ThemeChoice::System,
                 export_folder: ExportFolder::Fixed(r"C:\Users\alice\Exports".into()),
                 strip_metadata: true,
                 jump_step: JumpStep::One,
@@ -810,8 +881,8 @@ mod tests {
         };
         assert_eq!(
             prefs.summary(),
-            "volume=0.75 muted=false inspector_open=true window=1280x800 export_folder=fixed \
-             strip_metadata=true jump_step=1"
+            "volume=0.75 muted=false inspector_open=true window=1280x800 theme=system \
+             export_folder=fixed strip_metadata=true jump_step=1"
         );
     }
 

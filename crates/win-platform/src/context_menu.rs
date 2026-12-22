@@ -54,7 +54,7 @@ pub fn normalize_menu_items(items: &[ContextMenuItem]) -> Vec<ContextMenuItem> {
     normalized
 }
 
-/// Displays a native Windows 11 dark-mode popup context menu at the current mouse cursor screen
+/// Displays a native Windows 11 popup context menu at the current mouse cursor screen
 /// coordinates using `TrackPopupMenuEx(..., TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN, ...)`,
 /// returning the selected command `id` (or `None` if dismissed or `items` has no commands).
 ///
@@ -84,10 +84,15 @@ pub fn show_context_menu_at_cursor(
 }
 
 #[cfg(windows)]
+pub use win_impl::set_menu_theme;
+
+#[cfg(not(windows))]
+pub fn set_menu_theme(_: bool) {}
+
+#[cfg(windows)]
 mod win_impl {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::Once;
 
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::{
@@ -103,11 +108,10 @@ mod win_impl {
 
     use super::{ContextMenuItem, format_menu_label};
 
-    static INIT_DARK_MENUS: Once = Once::new();
-
     const UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE: usize = 135;
     const UXTHEME_ORDINAL_FLUSH_MENU_THEMES: usize = 136;
-    const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
+    pub(super) const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
+    pub(super) const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3;
 
     type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
     type FlushMenuThemesFn = unsafe extern "system" fn();
@@ -120,59 +124,63 @@ mod win_impl {
             .collect()
     }
 
-    /// Enables Windows 10 1903+ / Windows 11 dark-mode Win32 popup menus once per process via
-    /// `uxtheme.dll` ordinals 135 (`SetPreferredAppMode(ForceDark)`) and 136 (`FlushMenuThemes`).
+    /// An unnamed `uxtheme.dll` export, or `None` on Windows versions without it.
+    fn uxtheme_export(ordinal: usize) -> Option<unsafe extern "system" fn() -> isize> {
+        // SAFETY: Probes already-loaded `uxtheme.dll` first, falling back to System32-only
+        // `LoadLibraryExW` to avoid DLL search-order hijacking; intentionally kept loaded for
+        // process lifetime so uxtheme retains the preferred app mode state.
+        let uxtheme = unsafe {
+            GetModuleHandleW(w!("uxtheme.dll"))
+                .or_else(|_| LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        }
+        .ok()?;
+        // SAFETY: `uxtheme` is a valid module handle and the name pointer encodes `ordinal`
+        // (`MAKEINTRESOURCEA`).
+        unsafe {
+            GetProcAddress(
+                uxtheme,
+                PCSTR::from_raw(std::ptr::without_provenance(ordinal)),
+            )
+        }
+    }
+
+    /// Sets the process's preferred app mode and returns the previous one.
+    pub(super) fn swap_preferred_app_mode(mode: i32) -> Option<i32> {
+        let raw_fn = uxtheme_export(UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE)?;
+        // SAFETY: On Windows 10 1903+ / Windows 11, uxtheme ordinal 135 is
+        // `SetPreferredAppMode(PreferredAppMode) -> PreferredAppMode` (`extern "system"`).
+        let set_preferred_app_mode = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppModeFn>(
+                raw_fn,
+            )
+        };
+        // SAFETY: Callers pass `ForceDark` (`2`) or `ForceLight` (`3`), both defined
+        // `PreferredAppMode` values.
+        Some(unsafe { set_preferred_app_mode(mode) })
+    }
+
+    /// Draws Win32 popup menus dark or light from now on, whatever Windows itself is set to, via
+    /// `uxtheme.dll` ordinals 135 (`SetPreferredAppMode`) and 136 (`FlushMenuThemes`).
     /// Degrades silently on older Windows versions where these exports are absent.
-    pub(super) fn enable_dark_mode_menus() {
-        INIT_DARK_MENUS.call_once(|| {
-            // SAFETY: Probes already-loaded `uxtheme.dll` first, falling back to System32-only
-            // `LoadLibraryExW` to avoid DLL search-order hijacking; intentionally kept loaded for
-            // process lifetime so uxtheme retains the preferred app mode state.
-            let uxtheme = unsafe {
-                GetModuleHandleW(w!("uxtheme.dll")).or_else(|_| {
-                    LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
-                })
-            };
-            let Ok(uxtheme) = uxtheme else {
-                return;
-            };
-
-            let set_mode_ord =
-                PCSTR::from_raw(std::ptr::without_provenance(UXTHEME_ORDINAL_SET_PREFERRED_APP_MODE));
-            // SAFETY: `uxtheme` is a valid module handle and `set_mode_ord` encodes ordinal 135
-            // (`MAKEINTRESOURCEA(135)`).
-            if let Some(raw_fn) = unsafe { GetProcAddress(uxtheme, set_mode_ord) } {
-                // SAFETY: On Windows 10 1903+ / Windows 11, uxtheme ordinal 135 is
-                // `SetPreferredAppMode(PreferredAppMode) -> PreferredAppMode` (`extern "system"`).
-                let set_preferred_app_mode = unsafe {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, SetPreferredAppModeFn>(
-                        raw_fn,
-                    )
-                };
-                // SAFETY: `PREFERRED_APP_MODE_FORCE_DARK` (`2`) selects forced dark popup menus.
-                unsafe {
-                    let _ = set_preferred_app_mode(PREFERRED_APP_MODE_FORCE_DARK);
-                }
-            }
-
-            let flush_ord =
-                PCSTR::from_raw(std::ptr::without_provenance(UXTHEME_ORDINAL_FLUSH_MENU_THEMES));
-            // SAFETY: `uxtheme` is a valid module handle and `flush_ord` encodes ordinal 136
-            // (`MAKEINTRESOURCEA(136)`).
-            if let Some(raw_fn) = unsafe { GetProcAddress(uxtheme, flush_ord) } {
-                // SAFETY: On Windows 10 1809+ / Windows 11, uxtheme ordinal 136 is
-                // `FlushMenuThemes()` (`extern "system"`).
-                let flush_menu_themes = unsafe {
-                    std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemesFn>(
-                        raw_fn,
-                    )
-                };
-                // SAFETY: Flushes cached Win32 menu themes after switching preferred app mode.
-                unsafe {
-                    flush_menu_themes();
-                }
-            }
+    pub fn set_menu_theme(dark: bool) {
+        swap_preferred_app_mode(if dark {
+            PREFERRED_APP_MODE_FORCE_DARK
+        } else {
+            PREFERRED_APP_MODE_FORCE_LIGHT
         });
+        if let Some(raw_fn) = uxtheme_export(UXTHEME_ORDINAL_FLUSH_MENU_THEMES) {
+            // SAFETY: On Windows 10 1809+ / Windows 11, uxtheme ordinal 136 is
+            // `FlushMenuThemes()` (`extern "system"`).
+            let flush_menu_themes = unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, FlushMenuThemesFn>(
+                    raw_fn,
+                )
+            };
+            // SAFETY: Drops the menu theme cached for the previous mode. It takes no arguments.
+            unsafe {
+                flush_menu_themes();
+            }
+        }
     }
 
     pub(super) struct PopupMenuGuard(HMENU);
@@ -246,8 +254,6 @@ mod win_impl {
         if !unsafe { IsWindow(Some(parent)).as_bool() } {
             return None;
         }
-
-        enable_dark_mode_menus();
 
         let menu = PopupMenuGuard::from_normalized_items(normalized)?;
 
@@ -428,8 +434,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn win32_dark_mode_init_is_idempotent() {
-        win_impl::enable_dark_mode_menus();
-        win_impl::enable_dark_mode_menus();
+    fn menus_can_change_between_dark_and_light() {
+        use win_impl::{
+            PREFERRED_APP_MODE_FORCE_DARK as DARK, PREFERRED_APP_MODE_FORCE_LIGHT as LIGHT,
+            swap_preferred_app_mode,
+        };
+
+        set_menu_theme(true);
+        let Some(mode) = swap_preferred_app_mode(DARK) else {
+            return; // This Windows version has no app mode to set.
+        };
+        assert_eq!(mode, DARK);
+        set_menu_theme(false);
+        assert_eq!(swap_preferred_app_mode(LIGHT), Some(LIGHT));
+        set_menu_theme(true);
+        assert_eq!(swap_preferred_app_mode(DARK), Some(DARK));
     }
 }
