@@ -9925,7 +9925,7 @@ impl ShearApp {
         cx.spawn(async move |this, cx| {
             let bg = cx.background_executor().clone();
             let choice = run_on_sta_thread(&bg, "shear-confirm-merge", move || {
-                // Outside a merge, the work at stake is the open video's trims or pins.
+                // Outside a merge, the work at stake is the open video's trims, crops or pins.
                 confirm_discard_edits_dialog(
                     owner,
                     UnsavedChangesKind::SingleFileEdits,
@@ -30481,7 +30481,7 @@ mod tests {
                         "You have an unmerged clip order.\n\nDiscard the merge queue and {action}?"
                     )
                 );
-                assert!(!prompt.contains("trims or pins"), "{prompt}");
+                assert!(!prompt.contains("trims"), "{prompt}");
             }
 
             // Closing cancels the merge before it saves this order, so the order goes with it.
@@ -30500,7 +30500,7 @@ mod tests {
             app.active_export = None;
         });
 
-        // Outside a merge, the same prompts keep naming trims or pins word for word.
+        // Outside a merge, the same prompts keep naming the edits word for word.
         app.update(cx, |app, _| {
             app.exit_merge_mode();
             assert_eq!(app.unsaved_changes(), None);
@@ -30509,11 +30509,11 @@ mod tests {
             assert_eq!(kind, UnsavedChangesKind::SingleFileEdits);
             assert_eq!(
                 close_prompt(app),
-                "You have unexported trims or pins.\n\nDiscard changes and close Shear?"
+                "You have unexported trims, crops or pins.\n\nDiscard changes and close Shear?"
             );
             assert_eq!(
                 format_discard_edits_prompt(kind, "open a different video"),
-                "You have unexported trims or pins.\n\nDiscard changes and open a different video?"
+                "You have unexported trims, crops or pins.\n\nDiscard changes and open a different video?"
             );
         });
     }
