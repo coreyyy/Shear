@@ -130,11 +130,16 @@ mod win_impl {
     impl Drop for IpcServer {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
-            // Send an empty connection to wake ConnectNamedPipe cleanly.
-            let _ = try_send_to_running_instance(&self.pipe_name, &[]);
-            if let Some(h) = self.handle.take() {
-                let _ = h.join();
+            let Some(listener) = self.handle.take() else {
+                return;
+            };
+            // An empty connection wakes ConnectNamedPipe. One can miss this listener, because it
+            // is between two pipes or another listener takes it, so repeat until it has stopped.
+            while !listener.is_finished() {
+                let _ = try_send_to_running_instance(&self.pipe_name, &[]);
+                thread::sleep(Duration::from_millis(1));
             }
+            let _ = listener.join();
         }
     }
 
