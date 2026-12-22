@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crop;
 mod diagnostics;
 mod icons;
 mod player_bar;
@@ -30,23 +31,24 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shear_domain::{
-    AvailableEncoders, CompatibilityFix, ContainerFormat, CutAccuracy, CutEdge, CutMode,
-    CutWarning, DEFAULT_WAVEFORM_CAP_BYTES, ExportMode, ExportSpeed, FilmstripLayout, FrameEntry,
-    FrameIndex, FrameRateCap, IssueSeverity, JobGen, MediaIndex, MergeClipEntry,
-    MergeCompatibility, OutputPolicy, PeakPyramid, PinSnapConfig, PinSnapKind, PlanError,
-    PlaybackSpeed, PreviewAction, QualityLevel, RequestedRange, ResolutionCap, ResolvedAudioPlan,
-    RulerHit, RulerKeyframeTick, SIZE_LIMIT_LADDER_MB, SafeCutRange, SnapTargets, SpeedAudioPolicy,
-    StreamIndex, StreamInfo, StreamKind, ThumbKey, TimelineViewport, TranscodeAudioMode,
-    TranscodeConfig, TranscodePlan, TrimmerHit, UndoStack, VideoCodecChoice, absolute_long_path,
-    align_range_to_lossless_boundaries, build_export_plan, chapters_to_frame_ranges,
-    check_lossless_export_compatibility, check_merge_compatibility, compute_filmstrip_layout,
-    compute_ruler_keyframe_ticks, effective_export_streams, export_output_paths,
-    find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer, lossless_edge_snap_frames,
-    merge_output_label, merge_uses_lossless_flac_reencode, paths_collide, plan_new_segment_at,
-    plan_transcode, resolve_pixel_snap, resolve_safe_cut, smallest_fitting_limit_mb,
-    split_segment_output_path, step_preview_playback_from, suggest_merge_container,
-    suggested_merge_output_path,
+    AvailableEncoders, CompatibilityFix, ContainerFormat, Crop, CropAspect, CropRect, CutAccuracy,
+    CutEdge, CutMode, CutWarning, DEFAULT_WAVEFORM_CAP_BYTES, ExportMode, ExportSpeed,
+    FilmstripLayout, FrameEntry, FrameIndex, FrameRateCap, IssueSeverity, JobGen, MediaIndex,
+    MergeClipEntry, MergeCompatibility, OutputPolicy, PeakPyramid, PictureArea, PinSnapConfig,
+    PinSnapKind, PlanError, PlaybackSpeed, PreviewAction, QualityLevel, RequestedRange,
+    ResolutionCap, ResolvedAudioPlan, RulerHit, RulerKeyframeTick, SIZE_LIMIT_LADDER_MB,
+    SafeCutRange, SnapTargets, SpeedAudioPolicy, StreamIndex, StreamInfo, StreamKind, ThumbKey,
+    TimelineViewport, TranscodeAudioMode, TranscodeConfig, TranscodePlan, TrimmerHit, UndoStack,
+    VideoCodecChoice, absolute_long_path, align_range_to_lossless_boundaries, build_export_plan,
+    chapters_to_frame_ranges, check_lossless_export_compatibility, check_merge_compatibility,
+    compute_filmstrip_layout, compute_ruler_keyframe_ticks, effective_export_streams,
+    export_output_paths, find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer,
+    lossless_edge_snap_frames, merge_output_label, merge_uses_lossless_flac_reencode,
+    paths_collide, plan_new_segment_at, plan_transcode, resolve_pixel_snap, resolve_safe_cut,
+    smallest_fitting_limit_mb, split_segment_output_path, step_preview_playback_from,
+    suggest_merge_container, suggested_merge_output_path,
 };
+use shear_media::crop_overlay::{CropOverlay, CropOverlayStyle};
 use shear_media::indexer::{
     CoverArt, CoverArtFormat, IndexEvent, IndexedMedia, IndexerActor, index_media_fast,
     index_media_full,
@@ -83,6 +85,7 @@ use shear_win_platform::ipc::{
 };
 use shear_win_platform::taskbar::TaskbarProgress;
 
+use crate::crop::CropEdit;
 use crate::icons::{Glyph, icon, icon_tinted};
 use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
 use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
@@ -641,6 +644,7 @@ const MENU_PREV_MEDIA: u32 = 16;
 const MENU_NEXT_MEDIA: u32 = 17;
 const MENU_ROTATE_CW: u32 = 18;
 const MENU_ALIGN_EXACT_CUT: u32 = 19;
+const MENU_TOGGLE_CROP: u32 = 20;
 
 const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "ts", "m2ts", "webm", "avi", "m4v", "mp3", "flac", "wav", "m4a", "opus",
@@ -1597,13 +1601,22 @@ fn format_source_video_codec(codec: &str) -> String {
     }
 }
 
+fn format_crop(crop: Crop) -> String {
+    let CropRect { width, height, .. } = crop.rect();
+    match crop.aspect() {
+        CropAspect::Free => format!("{width} × {height}"),
+        aspect => format!("{} · {width} × {height}", aspect.label()),
+    }
+}
+
 fn format_transcode_recipe(
     plan: TranscodePlan,
     saved: Option<&ExportReceipt>,
-    rot_h: u32,
+    picture_h: u32,
     speed: ExportSpeed,
     rotation_cw_deg: i32,
     is_hdr: bool,
+    is_cropped: bool,
 ) -> String {
     let runtime_fallback = saved.is_some_and(ExportReceipt::used_mpeg4_fallback);
     let codec_label = if runtime_fallback || plan.h264_fallback {
@@ -1614,7 +1627,7 @@ fn format_transcode_recipe(
     let h_display = if plan.max_height > 0 {
         plan.max_height
     } else {
-        rot_h
+        picture_h
     };
     let video_part = if h_display > 0 {
         if plan.max_fps > 0 && plan.fit_reduced_fps {
@@ -1640,6 +1653,9 @@ fn format_transcode_recipe(
     if rotation_cw_deg != 0 {
         adjustments.push(format!("{rotation_cw_deg}°"));
     }
+    if is_cropped {
+        adjustments.push("crop".to_owned());
+    }
     let full = format!("MP4 · {video_part} · {audio_part} · exact cut");
     if adjustments.is_empty() && full.chars().count() <= 43 {
         return full;
@@ -1654,6 +1670,11 @@ fn format_transcode_recipe(
     if !adjustments.is_empty() {
         compact.push_str(" · ");
         compact.push_str(&adjustments.join(" "));
+    }
+    for (long, short) in [("HDR→SDR", "SDR"), (" (SW)", "")] {
+        if compact.chars().count() > 43 {
+            compact = compact.replace(long, short);
+        }
     }
     if compact.chars().count() <= 35 {
         compact.push_str(" · exact");
@@ -2745,6 +2766,7 @@ enum SheetRow {
     Resolution,
     MaxFps,
     Audio,
+    Crop,
     Rotation,
     Speed,
     SpeedAudio,
@@ -2837,7 +2859,7 @@ impl SheetMetrics {
                 mode_item_h: 24.0,
                 mode_gap: 8.0,
                 row_h: 26.0,
-                row_gap: 4.0,
+                row_gap: 3.0,
                 group_gap: 12.0,
                 seg_pad: 2.0,
                 seg_item_h: 20.0,
@@ -2892,7 +2914,12 @@ fn sheet_groups(
             let g_adj = if fold_adjust {
                 vec![SheetRow::AdjustCollapsed]
             } else {
-                vec![SheetRow::Rotation, SheetRow::Speed, SheetRow::StripMetadata]
+                vec![
+                    SheetRow::Crop,
+                    SheetRow::Rotation,
+                    SheetRow::Speed,
+                    SheetRow::StripMetadata,
+                ]
             };
             vec![g_what, g_how, g_adj]
         }
@@ -3342,6 +3369,7 @@ fn build_video_context_menu_items(
     full_screen: FullScreenItem,
     can_snapshot: bool,
     can_rotate: bool,
+    is_cropped: bool,
     in_merge: bool,
     adjacent: Option<(bool, bool)>,
 ) -> Vec<ContextMenuItem> {
@@ -3366,6 +3394,12 @@ fn build_video_context_menu_items(
             can_snapshot,
         ),
         menu_cmd(MENU_ROTATE_CW, "Rotate 90° clockwise", None, can_rotate),
+        menu_cmd(
+            MENU_TOGGLE_CROP,
+            if is_cropped { "Remove crop" } else { "Crop" },
+            Some("C"),
+            can_rotate,
+        ),
     ];
     if let Some((has_prev, has_next)) = adjacent {
         let (prev_label, next_label) = if in_merge {
@@ -3517,6 +3551,7 @@ enum ExportPlanFingerprint {
         speed: ExportSpeed,
         speed_audio: SpeedAudioPolicy,
         rotation: i32,
+        crop: Option<CropRect>,
         strip_metadata: bool,
         replace_existing: bool,
         destination: PathBuf,
@@ -4473,6 +4508,9 @@ struct ShearApp {
     fine_scrub_release_offset_px: f32,
     seg_drag: Option<(usize, usize)>,
     audition_loop: bool,
+    picture_area: PictureArea,
+    stage_scale: f32,
+    sent_crop_overlay: Option<CropOverlay>,
     preview_mode: Option<PreviewMode>,
     preview_active_span_idx: usize,
     preview_jump_cooldown_until: Option<Instant>,
@@ -4521,6 +4559,7 @@ struct ShearApp {
     /// Folder of the last finished export. Suggested outputs go here instead of beside the source.
     last_export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
+    crop: Option<CropEdit>,
     strip_metadata: bool,
     replace_existing: bool,
     merge_gen: JobGen,
@@ -4752,6 +4791,9 @@ impl ShearApp {
             fine_scrub_release_offset_px: 0.0,
             seg_drag: None,
             audition_loop: false,
+            picture_area: PictureArea::default(),
+            stage_scale: 1.0,
+            sent_crop_overlay: None,
             preview_mode: None,
             preview_active_span_idx: 0,
             preview_jump_cooldown_until: None,
@@ -4796,6 +4838,7 @@ impl ShearApp {
             user_chose_container: false,
             planned_export_path: None,
             export_rotation_cw: 0,
+            crop: None,
             strip_metadata: false,
             replace_existing: false,
             merge_gen: JobGen(0),
@@ -5580,6 +5623,7 @@ impl ShearApp {
         self.user_chose_transcode_codec = false;
         self.planned_export_path = None;
         self.export_rotation_cw = 0;
+        self.crop = None;
         self.inspector.close_export_controls();
         self.export_adjust_unfolded = false;
         self.strip_metadata = false;
@@ -6327,7 +6371,7 @@ impl ShearApp {
                     }
                     changed = true;
                 }
-                PlaybackEvent::PictureArea(_) => {}
+                PlaybackEvent::PictureArea(area) => self.picture_area = area,
                 PlaybackEvent::SnapshotSaved { path } => {
                     self.set_transient_status(format!("Saved frame {}", file_display_name(&path)));
                     changed = true;
@@ -7740,6 +7784,7 @@ impl ShearApp {
             },
             can_snapshot,
             can_rotate,
+            self.shown_crop().is_some(),
             self.merge_queue.is_some(),
             adjacent,
         )
@@ -7785,6 +7830,7 @@ impl ShearApp {
                 let next = (self.export_rotation_cw + 90) % 360;
                 self.set_export_rotation(next);
             }
+            MENU_TOGGLE_CROP => self.toggle_crop(cx),
             MENU_PREV_MEDIA => self.open_adjacent(-1, cx),
             MENU_NEXT_MEDIA => self.open_adjacent(1, cx),
             MENU_RESET_TRIM => self.reset_trim_to_full(),
@@ -7972,6 +8018,10 @@ impl ShearApp {
             0 | 90 | 180 | 270 => norm,
             _ => ((norm + 45) / 90 * 90) % 360,
         };
+        let quarter_turns = (snapped - self.export_rotation_cw).rem_euclid(360) / 90;
+        self.crop = self
+            .crop
+            .map(|edit| edit.turned_cw(quarter_turns.unsigned_abs()));
         self.export_rotation_cw = snapped;
         if let Some(pb) = &self.playback {
             pb.send(PlaybackCommand::SetVideoRotate(snapped));
@@ -8158,8 +8208,8 @@ impl ShearApp {
         if self.active_export.is_some() {
             return;
         }
-        let (_, rot_h) = self.rotated_video_dims();
-        self.transcode_config.max_resolution = cap.normalized(rot_h);
+        let (_, picture_h) = self.export_picture_dims();
+        self.transcode_config.max_resolution = cap.normalized(picture_h);
     }
 
     fn set_transcode_max_fps(&mut self, cap: FrameRateCap) {
@@ -8194,6 +8244,170 @@ impl ShearApp {
             return;
         }
         self.export_speed_audio = policy;
+    }
+
+    fn shown_crop(&self) -> Option<CropEdit> {
+        self.crop.filter(|_| {
+            self.export_mode == ExportMode::Transcode
+                && self.merge_queue.is_none()
+                && self.current_has_enabled_video()
+        })
+    }
+
+    fn applied_crop(&self) -> Option<CropRect> {
+        self.shown_crop()?.crop().region()
+    }
+
+    fn export_picture_dims(&self) -> (u32, u32) {
+        self.applied_crop().map_or_else(
+            || self.rotated_video_dims(),
+            |crop| (crop.width, crop.height),
+        )
+    }
+
+    fn can_change_crop(&self) -> bool {
+        self.active_export.is_none()
+            && self.merge_queue.is_none()
+            && self.loaded_media_has_video()
+            && self.current_has_enabled_video()
+            && !self.has_active_pointer_drag()
+    }
+
+    fn set_crop_aspect(&mut self, aspect: Option<CropAspect>) {
+        if !self.can_change_crop() {
+            return;
+        }
+        self.crop = aspect.and_then(|aspect| match self.crop {
+            Some(edit) => Some(edit.with_aspect(aspect)),
+            None => Crop::new(self.rotated_video_dims(), aspect).map(CropEdit::new),
+        });
+    }
+
+    fn toggle_crop(&mut self, cx: &mut Context<Self>) {
+        if !self.can_change_crop() {
+            return;
+        }
+        if self.shown_crop().is_some() {
+            self.set_crop_aspect(None);
+            return;
+        }
+        if self.full_screen.is_some() {
+            self.exit_full_screen(cx);
+        }
+        self.stop_preview_mode();
+        self.set_export_mode(ExportMode::Transcode);
+        if self.crop.is_none() {
+            self.set_crop_aspect(Some(CropAspect::Free));
+        }
+        self.set_inspector_open(true);
+        self.inspector.select_tab(InspectorTab::Export);
+        self.export_adjust_unfolded = true;
+        self.inspector.export_open_row = Some(SheetRow::Crop);
+        self.export_scroll.scroll_to_bottom();
+    }
+
+    fn crop_is_editable(&self) -> bool {
+        self.shown_crop().is_some()
+            && self.full_screen.is_none()
+            && self.preview_mode.is_none()
+            && self.active_export.is_none()
+    }
+
+    fn sync_crop_overlay(&mut self) {
+        let editable = self.crop_is_editable();
+        if !editable {
+            self.release_crop();
+        }
+        let overlay = self.shown_crop().map(|edit| CropOverlay {
+            crop: edit.crop(),
+            style: if editable {
+                CropOverlayStyle::Editing {
+                    scale: f64::from(self.stage_scale),
+                    dragging: edit.is_dragging(),
+                }
+            } else {
+                CropOverlayStyle::Result
+            },
+        });
+        if overlay != self.sent_crop_overlay {
+            self.sent_crop_overlay = overlay;
+            if let Some(pb) = &self.playback {
+                pb.send(PlaybackCommand::SetCropOverlay(overlay));
+            }
+        }
+    }
+
+    fn crop_stage(&self) -> crop::Stage {
+        let (x, y, _, _) = self.last_video_phys.get();
+        crop::Stage {
+            origin: (x, y),
+            scale: self.stage_scale,
+            picture: self.picture_area,
+        }
+    }
+
+    fn press_crop(&mut self, position: gpui::Point<Pixels>) -> bool {
+        let stage = self.crop_stage();
+        self.crop_is_editable()
+            && self
+                .crop
+                .as_mut()
+                .is_some_and(|edit| edit.press(position, &stage))
+    }
+
+    fn crop_pointer_moved(&mut self, position: gpui::Point<Pixels>) -> bool {
+        if !self.crop_is_editable() {
+            return false;
+        }
+        let stage = self.crop_stage();
+        let playing = !self.is_paused;
+        let pointer_busy = self.has_active_pointer_drag();
+        let Some(edit) = &mut self.crop else {
+            return false;
+        };
+        if !edit.is_held() {
+            return !pointer_busy && edit.hover(position, &stage);
+        }
+        let was_dragging = edit.is_dragging();
+        let changed = edit.drag_to(position, &stage, playing);
+        if playing && edit.is_dragging() && !was_dragging {
+            // During playback mpv redraws the box only with the next video frame, so it would
+            // trail the pointer.
+            self.set_playing(false);
+        }
+        self.sync_crop_overlay();
+        changed
+    }
+
+    fn release_crop(&mut self) {
+        let resume = self.crop.as_mut().is_some_and(CropEdit::release);
+        self.resume_after_crop_drag(resume);
+    }
+
+    fn cancel_crop_drag(&mut self) {
+        let resume = self.crop.as_mut().is_some_and(CropEdit::cancel);
+        self.resume_after_crop_drag(resume);
+    }
+
+    fn resume_after_crop_drag(&mut self, resume: bool) {
+        if resume && self.is_paused {
+            self.set_playing(true);
+        }
+    }
+
+    fn stage_clicked(&mut self, click_count: usize, window: &Window, cx: &mut Context<Self>) {
+        if click_count == 1 {
+            let was_playing = !self.is_paused;
+            self.stage_click_prev_playing = Some(was_playing);
+            self.toggle_play_pause();
+        } else if click_count >= 2 {
+            if let Some(pre_playing) = self.stage_click_prev_playing.take() {
+                self.set_playing(pre_playing);
+            }
+            if click_count == 2 {
+                self.toggle_full_screen(window, cx);
+            }
+        }
     }
 
     fn rotated_video_dims(&self) -> (u32, u32) {
@@ -8255,7 +8469,7 @@ impl ShearApp {
             &snap.enabled_streams,
             self.strip_metadata,
         );
-        let (rot_w, rot_h) = self.rotated_video_dims();
+        let (picture_w, picture_h) = self.export_picture_dims();
         let per_job_durs = self.per_job_output_durations_sec();
         collect_export_issues(
             &media.index.streams,
@@ -8266,8 +8480,8 @@ impl ShearApp {
             self.export_speed,
             self.export_speed_audio,
             &per_job_durs,
-            rot_w,
-            rot_h,
+            picture_w,
+            picture_h,
             self.available_encoders,
         )
         .iter()
@@ -8329,6 +8543,7 @@ impl ShearApp {
             speed: self.export_speed,
             speed_audio: self.export_speed_audio,
             rotation: self.export_rotation_cw,
+            crop: self.applied_crop(),
             strip_metadata: self.strip_metadata,
             replace_existing: self.replace_existing,
             destination,
@@ -8658,13 +8873,13 @@ impl ShearApp {
 
     fn planned_output_path_and_custom(&self) -> (Option<PathBuf>, bool) {
         let armed = self.replace_existing && self.replace_source_eligibility().is_ok();
-        let (_, rot_h) = self.rotated_video_dims();
+        let (_, picture_h) = self.export_picture_dims();
         resolve_planned_output_path_for_mode(
             self.current_path.as_deref(),
             self.export_container,
             self.export_mode,
             self.transcode_config,
-            rot_h,
+            picture_h,
             self.available_encoders,
             self.export_speed,
             armed,
@@ -8925,7 +9140,7 @@ impl ShearApp {
         let encoders = self.available_encoders;
         let speed = self.export_speed;
         let audio_policy = self.export_speed_audio;
-        let (rot_w, rot_h) = self.rotated_video_dims();
+        let (picture_w, picture_h) = self.export_picture_dims();
         let is_multi_file = !snap.merge_segments && reqs.len() > 1;
         let has_video = media
             .index
@@ -8942,6 +9157,7 @@ impl ShearApp {
         } else {
             0
         };
+        let crop = self.applied_crop();
         let strip_metadata = self.strip_metadata;
 
         let per_job_durs = self.per_job_output_durations_sec();
@@ -8963,8 +9179,8 @@ impl ShearApp {
                     speed,
                     audio_policy,
                     &per_job_durs,
-                    rot_w,
-                    rot_h,
+                    picture_w,
+                    picture_h,
                     encoders,
                 );
                 if let Some(first_err) = compat_issues
@@ -9195,8 +9411,8 @@ impl ShearApp {
                 let batch = plan_transcode_batch(
                     transcode_config,
                     &per_job_durs,
-                    rot_w,
-                    rot_h,
+                    picture_w,
+                    picture_h,
                     has_audio,
                     src_audio_codec,
                     speed,
@@ -9315,7 +9531,7 @@ impl ShearApp {
                                 plan: job_plan,
                                 speed,
                                 rotation_cw_deg,
-                                crop: None,
+                                crop,
                                 strip_metadata,
                             };
                             let export_report = match export_transcode_to_path_with_report(
@@ -10474,6 +10690,7 @@ impl ShearApp {
             || self.timecode_drag_selecting
             || self.seg_drag.is_some()
             || self.inspector_scrollbar_drag.is_some()
+            || self.crop.is_some_and(|edit| edit.is_held())
             || self
                 .merge_queue
                 .as_ref()
@@ -10529,6 +10746,7 @@ impl ShearApp {
     }
 
     fn cancel_pointer_drag(&mut self, action: EscapeAction) {
+        self.cancel_crop_drag();
         self.live_trim = None;
         self.seg_drag = None;
         if let Some(queue) = self.merge_queue.as_mut() {
@@ -10563,6 +10781,7 @@ impl ShearApp {
     }
 
     fn finish_pointer_drags(&mut self) {
+        self.release_crop();
         self.clear_drag_tracking();
         if let Some((from, to)) = self.seg_drag.take()
             && from != to
@@ -11065,6 +11284,7 @@ impl ShearApp {
             }
             (false, false, "s") => self.split_at_playhead(),
             (false, false, "m") => self.toggle_pin_at_playhead(),
+            (false, false, "c") => self.toggle_crop(cx),
             (false, false, "\\") => self.toggle_audition_loop(),
             (false, false, "1") => {
                 self.set_inspector_open(true);
@@ -15129,7 +15349,10 @@ impl ShearApp {
                 .child(div().flex_1().min_w_0().child(expanded_control(cx)));
         }
 
+        let value_text = value_text.into();
+        let value_sel = value_text.clone();
         let val_el = div()
+            .debug_selector(move || format!("{id}:{value_sel}"))
             .min_w_0()
             .overflow_hidden()
             .whitespace_nowrap()
@@ -15141,7 +15364,7 @@ impl ShearApp {
                 FontWeight::NORMAL
             })
             .text_color(value_color)
-            .child(value_text.into());
+            .child(value_text);
 
         let chip = div()
             .id(id)
@@ -15598,6 +15821,7 @@ impl ShearApp {
         let active_speed = self.export_speed;
         let active_speed_audio = self.export_speed_audio;
         let active_rotation = self.export_rotation_cw;
+        let active_crop = self.shown_crop().map(|edit| edit.crop());
         let strip_meta = self.strip_metadata;
         let show_speed_audio = active_mode == ExportMode::Lossless
             && !active_speed.is_default()
@@ -15648,7 +15872,7 @@ impl ShearApp {
 
         let out_sec = active_speed.scaled_duration(effective_sec);
         let req_out_sec = active_speed.scaled_duration(requested_sec);
-        let (rot_w, rot_h) = self.rotated_video_dims();
+        let (picture_w, picture_h) = self.export_picture_dims();
         let src_audio_codec = first_enabled_audio_codec(streams, &effective_streams);
         let per_job_durs = self.per_job_output_durations_sec();
 
@@ -15660,8 +15884,8 @@ impl ShearApp {
             Some(plan_transcode_batch(
                 active_transcode,
                 &per_job_durs,
-                rot_w,
-                rot_h,
+                picture_w,
+                picture_h,
                 has_audio,
                 src_audio_codec,
                 active_speed,
@@ -15684,8 +15908,8 @@ impl ShearApp {
                 active_speed,
                 active_speed_audio,
                 &per_job_durs,
-                rot_w,
-                rot_h,
+                picture_w,
+                picture_h,
                 active_encoders,
             )
         } else {
@@ -15759,7 +15983,7 @@ impl ShearApp {
             active_container,
             has_video,
         );
-        let res_opts = ResolutionCap::options_for(rot_h);
+        let res_opts = ResolutionCap::options_for(picture_h);
         let can_expand = |row| {
             !exporting
                 && match row {
@@ -15767,7 +15991,7 @@ impl ShearApp {
                     SheetRow::Resolution => res_opts.len() > 1,
                     SheetRow::MaxFps => true,
                     SheetRow::Audio => has_audio,
-                    SheetRow::Rotation => has_media && has_video,
+                    SheetRow::Crop | SheetRow::Rotation => has_media && has_video,
                     SheetRow::Speed => has_media,
                     _ => false,
                 }
@@ -16097,7 +16321,7 @@ impl ShearApp {
                         .render_size_limit_row(theme, m, exporting, &focus_ring, cx)
                         .into_any_element(),
                     SheetRow::Resolution => {
-                        let norm_res = active_transcode.max_resolution.normalized(rot_h);
+                        let norm_res = active_transcode.max_resolution.normalized(picture_h);
                         let fit_reduced = first_plan.is_some_and(|p| p.fit_reduced_height);
                         let planned_h = first_plan.map_or(0, |p| p.max_height);
                         let (val_label, val_color, emphasized, tip): (
@@ -16112,9 +16336,18 @@ impl ShearApp {
                                 true,
                                 Some("Downscaled automatically to fit Max size".into()),
                             )
+                        } else if norm_res != ResolutionCap::Source
+                            && planned_h > norm_res.cap_height(picture_h)
+                        {
+                            (
+                                format!("{} → {planned_h}p", norm_res.label()),
+                                theme.text,
+                                true,
+                                Some("Raised to keep the picture wide enough to encode".into()),
+                            )
                         } else if norm_res == ResolutionCap::Source {
-                            let lbl = if rot_h > 0 {
-                                format!("Source · {rot_h}p")
+                            let lbl = if picture_h > 0 {
+                                format!("Source · {picture_h}p")
                             } else {
                                 "Source".to_owned()
                             };
@@ -16295,6 +16528,54 @@ impl ShearApp {
                                     cx,
                                     |this, mode, _, _| {
                                         this.set_transcode_audio(mode);
+                                        this.inspector.export_open_row = None;
+                                    },
+                                )
+                                .into_any_element()
+                            },
+                        )
+                        .into_any_element()
+                    }
+                    SheetRow::Crop => {
+                        let val_color = if active_crop.is_some() {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        };
+                        self.render_quiet_sheet_row(
+                            theme,
+                            m,
+                            &focus_ring,
+                            SheetRow::Crop,
+                            "tc-crop-row",
+                            "Crop",
+                            active_crop.map_or_else(|| "None".to_owned(), format_crop),
+                            val_color,
+                            active_crop.is_some(),
+                            active_crop.is_some(),
+                            can_expand(row_kind),
+                            None,
+                            cx,
+                            |cx| {
+                                let choices =
+                                    std::iter::once(SegChoice::new(None, "Off"))
+                                        .chain(CropAspect::ALL.map(|aspect| {
+                                            SegChoice::new(Some(aspect), aspect.label())
+                                        }))
+                                        .collect();
+                                segmented_choice(
+                                    "tc-crop",
+                                    theme,
+                                    m.seg_item_h,
+                                    m.seg_pad,
+                                    Theme::TEXT_XS,
+                                    exporting,
+                                    &focus_ring,
+                                    choices,
+                                    Some(active_crop.map(|crop| crop.aspect())),
+                                    cx,
+                                    |this, aspect, _, _| {
+                                        this.set_crop_aspect(aspect);
                                         this.inspector.export_open_row = None;
                                     },
                                 )
@@ -16557,6 +16838,9 @@ impl ShearApp {
                     }
                     SheetRow::AdjustCollapsed => {
                         let mut parts = Vec::new();
+                        if active_crop.is_some() {
+                            parts.push("Crop".to_owned());
+                        }
                         if has_video && active_rotation != 0 {
                             parts.push(format!("+{active_rotation}°"));
                         }
@@ -16567,11 +16851,14 @@ impl ShearApp {
                             parts.push("Strip".to_owned());
                         }
                         let has_adj = !parts.is_empty();
-                        let summary = if has_adj {
+                        let summary = if parts.len() == 4 {
+                            parts.join(" ")
+                        } else if has_adj {
                             parts.join(" · ")
                         } else {
                             "None".to_owned()
                         };
+                        let summary_sel = summary.clone();
                         let hover_bg = theme.surface_card;
                         let hover_border = theme.border;
                         let press_bg = theme.element_active;
@@ -16612,6 +16899,9 @@ impl ShearApp {
                                         }))
                                         .child(
                                             div()
+                                                .debug_selector(move || {
+                                                    format!("exp-adjust-fold:{summary_sel}")
+                                                })
                                                 .min_w_0()
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
@@ -16706,8 +16996,8 @@ impl ShearApp {
                             .primary_source_video_codec()
                             .map(|c| format_source_video_codec(&c))
                             .unwrap_or_else(|| "Video".to_owned());
-                        if rot_h > 0 {
-                            parts.push(format!("{codec_str} {rot_h}p"));
+                        if picture_h > 0 {
+                            parts.push(format!("{codec_str} {picture_h}p"));
                         } else {
                             parts.push(codec_str);
                         }
@@ -16762,10 +17052,11 @@ impl ShearApp {
                         format_transcode_recipe(
                             plan,
                             saved,
-                            rot_h,
+                            picture_h,
                             active_speed,
                             active_rotation,
                             is_hdr,
+                            active_crop.is_some_and(|crop| crop.region().is_some()),
                         )
                     } else {
                         format!("MP4 · {} · exact cut", active_transcode.codec.label())
@@ -19451,6 +19742,7 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 &[Key("I"), Sep("/"), Key("O"), Sep("/"), Gesture("Drag")],
             ),
             ("Toggle pin", true, &[Key("M")]),
+            ("Crop video", false, &[Key("C")]),
             ("Split / add clip", false, &[Key("S"), Sep("/"), Key("A")]),
             ("Context menu", false, &[Gesture("Right-click")]),
             ("Bypass snapping", false, &[Gesture("Hold"), Key("Alt")]),
@@ -19502,7 +19794,7 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
 };
 
 const SHORTCUTS_PADDING: f32 = 4.0;
-const SHORTCUTS_ROW_HEIGHT: f32 = 20.0;
+const SHORTCUTS_ROW_HEIGHT: f32 = 19.0;
 const SHORTCUTS_DIVIDER_GAP: f32 = 2.0;
 #[cfg(test)]
 const SHORTCUTS_FOOTER_HEIGHT: f32 = 29.0;
@@ -19786,6 +20078,8 @@ impl Render for ShearApp {
         }
         let theme = Theme::of(cx).clone();
         let scale = window.scale_factor();
+        self.stage_scale = scale;
+        self.sync_crop_overlay();
         let host_hwnd = self.video_host.as_ref().map(ChildVideoHost::hwnd_raw);
         let has_media = self.current_path.is_some();
         let last_phys = Rc::clone(&self.last_video_phys);
@@ -19921,6 +20215,10 @@ impl Render for ShearApp {
         let drop_ring = theme.ring;
         let drop_bg = theme.surface_raised;
 
+        let stage_cursor = self
+            .crop
+            .filter(|_| self.crop_is_editable())
+            .map_or(gpui::CursorStyle::PointingHand, |edit| edit.cursor());
         // Only the inactive HWND variants may draw GPUI content inside the stage.
         let video_stage = div()
             .id("video-stage")
@@ -19930,23 +20228,23 @@ impl Render for ShearApp {
             .bg(theme.bg)
             .relative()
             .when(has_media, |el| {
-                el.cursor_pointer()
+                el.cursor(stage_cursor)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                            if ev.click_count == 1 {
-                                let was_playing = !this.is_paused;
-                                this.stage_click_prev_playing = Some(was_playing);
-                                this.toggle_play_pause();
-                            } else if ev.click_count >= 2 {
-                                if let Some(pre_playing) = this.stage_click_prev_playing.take() {
-                                    this.set_playing(pre_playing);
-                                }
-                                if ev.click_count == 2 {
-                                    this.toggle_full_screen(window, cx);
-                                }
+                            if !this.press_crop(ev.position) {
+                                this.stage_clicked(ev.click_count, window, cx);
                             }
                             cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                            if this.crop.as_mut().is_some_and(CropEdit::take_click) {
+                                this.stage_clicked(ev.click_count, window, cx);
+                                cx.notify();
+                            }
                         }),
                     )
                     .on_mouse_up(
@@ -20564,6 +20862,9 @@ impl Render for ShearApp {
                         cx.notify();
                     }
                     return;
+                }
+                if this.crop_pointer_moved(ev.position) {
+                    cx.notify();
                 }
                 if this.handle_active_drag_move(ev.position.x, ev.modifiers.alt, ev.modifiers.shift)
                 {
@@ -22417,6 +22718,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             None,
         );
         assert!(paused_clean.iter().any(|i| matches!(
@@ -22453,6 +22755,16 @@ mod tests {
                 ..
             } if label == "Rotate 90° clockwise"
         )));
+        assert!(paused_clean.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Command {
+                id: MENU_TOGGLE_CROP,
+                label,
+                shortcut: Some(shortcut),
+                enabled: true,
+                ..
+            } if label == "Crop" && shortcut == "C"
+        )));
         assert!(!paused_clean.iter().any(|i| matches!(
             i,
             ContextMenuItem::Command {
@@ -22485,6 +22797,7 @@ mod tests {
             FullScreenItem::Exit,
             false,
             false,
+            true,
             false,
             Some((false, true)),
         );
@@ -22519,6 +22832,15 @@ mod tests {
                 enabled: false,
                 ..
             }
+        )));
+        assert!(playing_trimmed_max.iter().any(|i| matches!(
+            i,
+            ContextMenuItem::Command {
+                id: MENU_TOGGLE_CROP,
+                label,
+                enabled: false,
+                ..
+            } if label == "Remove crop"
         )));
         assert!(playing_trimmed_max.iter().any(|i| matches!(
             i,
@@ -22568,6 +22890,7 @@ mod tests {
             true,
             false,
             FullScreenItem::Unavailable,
+            false,
             false,
             false,
             false,
@@ -25000,11 +25323,11 @@ mod tests {
         )
         .expect("20 MB plan");
         assert_eq!(
-            format_transcode_recipe(d20_plan, None, 1080, ExportSpeed::Normal, 0, false),
+            format_transcode_recipe(d20_plan, None, 1080, ExportSpeed::Normal, 0, false, false),
             "MP4 · H.264 1080p · AAC 160k · exact cut"
         );
         assert_eq!(
-            format_transcode_recipe(d20_plan, None, 1080, ExportSpeed::Double, 90, true),
+            format_transcode_recipe(d20_plan, None, 1080, ExportSpeed::Double, 90, true, false),
             "H.264 1080p · AAC · HDR→SDR 2x 90° · exact"
         );
 
@@ -25023,7 +25346,7 @@ mod tests {
         )
         .expect("AV1 1440p plan");
         assert_eq!(
-            format_transcode_recipe(av1_plan, None, 1440, ExportSpeed::Normal, 0, false),
+            format_transcode_recipe(av1_plan, None, 1440, ExportSpeed::Normal, 0, false, false),
             "MP4 · AV1 1440p · audio copy · exact cut"
         );
 
@@ -25043,14 +25366,25 @@ mod tests {
         )
         .expect("SW MPEG-4 plan");
         assert_eq!(
-            format_transcode_recipe(sw_plan, None, 1080, ExportSpeed::Normal, 0, false),
+            format_transcode_recipe(sw_plan, None, 1080, ExportSpeed::Normal, 0, false, false),
             "MPEG-4 (SW) 1080p · AAC · exact"
         );
 
         let long_recipe =
-            format_transcode_recipe(sw_plan, None, 1080, ExportSpeed::Half, 270, true);
+            format_transcode_recipe(sw_plan, None, 1080, ExportSpeed::Half, 270, true, false);
         assert!(long_recipe.chars().count() <= 43);
         assert!(long_recipe.contains("HDR→SDR 0.5x 270°"));
+
+        assert_eq!(
+            format_transcode_recipe(d20_plan, None, 1080, ExportSpeed::Normal, 90, false, true),
+            "H.264 1080p · AAC · 90° crop · exact"
+        );
+        let longest =
+            format_transcode_recipe(sw_plan, None, 1080, ExportSpeed::Half, 270, true, true);
+        assert!(longest.chars().count() <= 43, "{longest}");
+        for token in ["MPEG-4", "1080p", "AAC", "SDR", "0.5x", "270°", "crop"] {
+            assert!(longest.contains(token), "{token} missing from {longest}");
+        }
 
         assert_eq!(format_bytes_exact(12_000_000), "12.0 MB");
         assert_eq!(format_bytes(12_000_000), "~12.0 MB");
@@ -26854,6 +27188,13 @@ mod tests {
         });
     }
 
+    const SQUARE_CROP: CropRect = CropRect {
+        x: 280,
+        y: 0,
+        width: 720,
+        height: 720,
+    };
+
     fn transcode_receipt_plan(actual: PathBuf) -> ExportPlanFingerprint {
         ExportPlanFingerprint::Edit {
             source: "source.mp4".into(),
@@ -26867,6 +27208,7 @@ mod tests {
             speed: ExportSpeed::Normal,
             speed_audio: SpeedAudioPolicy::PitchPreserved,
             rotation: 0,
+            crop: None,
             strip_metadata: false,
             replace_existing: false,
             destination: actual,
@@ -26900,7 +27242,7 @@ mod tests {
             status_line: "Exported clip.mp4".to_owned(),
         };
         let recipe = |saved: Option<&ExportReceipt>| {
-            format_transcode_recipe(plan, saved, 720, ExportSpeed::Normal, 0, false)
+            format_transcode_recipe(plan, saved, 720, ExportSpeed::Normal, 0, false, false)
         };
         assert!(recipe(Some(&receipt)).contains("H.264"));
         let ExportReceipt::PlanMatched {
@@ -26930,7 +27272,7 @@ mod tests {
         };
         let media = vfr_fixture();
         let mut status = StatusState::new("", false);
-        for change in 0..3 {
+        for change in 0..4 {
             let mut current = plan.clone();
             status.set_export_completion("Exported clip.mp4".into(), false);
             status.clear_stale_completion(receipt.for_plan(&current).is_some(), Some(&media));
@@ -26939,6 +27281,7 @@ mod tests {
                 snapshot,
                 mode,
                 rotation,
+                crop,
                 ..
             } = &mut current
             else {
@@ -26947,7 +27290,8 @@ mod tests {
             match change {
                 0 => snapshot.segments[0].end = FrameIndex(100),
                 1 => *mode = ExportMode::Lossless,
-                _ => *rotation = 90,
+                2 => *rotation = 90,
+                _ => *crop = Some(SQUARE_CROP),
             }
             status.clear_stale_completion(receipt.for_plan(&current).is_some(), Some(&media));
             assert_eq!(status.line, format_idle_source_status(&media));
@@ -27034,7 +27378,7 @@ mod tests {
             Some(actual.as_path())
         );
         assert_eq!(display(&plan), "6,549,196 B");
-        for change in 0..12 {
+        for change in 0..13 {
             let mut current = plan.clone();
             let ExportPlanFingerprint::Edit {
                 snapshot,
@@ -27044,6 +27388,7 @@ mod tests {
                 speed,
                 speed_audio,
                 rotation,
+                crop,
                 strip_metadata,
                 replace_existing,
                 destination,
@@ -27064,6 +27409,7 @@ mod tests {
                 8 => *rotation = 90,
                 9 => *strip_metadata = true,
                 10 => *replace_existing = true,
+                11 => *crop = Some(SQUARE_CROP),
                 _ => *destination = "another.mp4".into(),
             }
             assert_eq!(display(&current), "~4.2 MB", "change {change}");
@@ -30479,6 +30825,7 @@ mod tests {
             720,
             ExportSpeed::Normal,
             0,
+            false,
             false,
         );
         assert!(recipe.contains("H.264"));
@@ -37160,5 +37507,525 @@ mod tests {
             app.read_with(cx, |a, _| a.drag_mode.is_none()),
             "the volume drag ends with full screen"
         );
+    }
+
+    fn crop_editor(
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::Entity<ShearApp>, &mut gpui::VisualTestContext) {
+        let (app, cx) = test_editor(cx);
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        app.update(cx, |a, cx| {
+            a.test_video_surface = Some(TestVideoSurface::default());
+            a.set_inspector_open(true);
+            a.inspector.select_tab(InspectorTab::Export);
+            a.set_export_mode(ExportMode::Transcode);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let stage = cx.debug_bounds("video-stage").unwrap();
+        app.update(cx, |a, _| {
+            let physical = |p: Pixels| f64::from(f32::from(p)) * f64::from(a.stage_scale);
+            a.picture_area = PictureArea {
+                left: physical(stage.left()),
+                top: physical(stage.top()),
+                width: physical(stage.size.width),
+                height: physical(stage.size.height),
+            };
+        });
+        (app, cx)
+    }
+
+    fn set_crop(
+        app: &gpui::Entity<ShearApp>,
+        cx: &mut gpui::VisualTestContext,
+        aspect: Option<CropAspect>,
+    ) {
+        app.update(cx, |a, cx| {
+            a.set_crop_aspect(aspect);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn crop_size(app: &gpui::Entity<ShearApp>, cx: &gpui::VisualTestContext) -> Option<(u32, u32)> {
+        app.read_with(cx, |a, _| {
+            let rect = a.crop?.crop().rect();
+            Some((rect.width, rect.height))
+        })
+    }
+
+    fn on_picture(cx: &mut gpui::VisualTestContext, x: f32, y: f32) -> gpui::Point<Pixels> {
+        let stage = cx.debug_bounds("video-stage").unwrap();
+        point(
+            stage.left() + stage.size.width * x,
+            stage.top() + stage.size.height * y,
+        )
+    }
+
+    fn sheet_shows(cx: &mut gpui::VisualTestContext, row: &str, value: &str) -> bool {
+        let sel: &'static str = Box::leak(format!("{row}:{value}").into_boxed_str());
+        cx.debug_bounds(sel).is_some()
+    }
+
+    #[gpui::test]
+    fn crop_row_offers_presets_and_shows_the_size_it_keeps(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        assert!(sheet_shows(cx, "tc-crop-row", "None"));
+        for (idx, size, value) in [
+            (1, (1280, 720), "1280 × 720"),
+            (2, (1280, 720), "16:9 · 1280 × 720"),
+            (3, (406, 720), "9:16 · 406 × 720"),
+            (4, (720, 720), "1:1 · 720 × 720"),
+            (5, (576, 720), "4:5 · 576 × 720"),
+        ] {
+            app.update(cx, |a, cx| {
+                a.inspector.export_open_row = Some(SheetRow::Crop);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let sel: &'static str = Box::leak(format!("tc-crop-{idx}").into_boxed_str());
+            let choice = cx.debug_bounds(sel).unwrap();
+            cx.simulate_click(choice.center(), Default::default());
+            cx.run_until_parked();
+            assert!(sheet_shows(cx, "tc-crop-row", value), "{value}");
+            assert_eq!(app.read_with(cx, |a, _| a.export_picture_dims()), size);
+        }
+        app.update(cx, |a, cx| {
+            a.inspector.export_open_row = Some(SheetRow::Crop);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let off = cx.debug_bounds("tc-crop-0").unwrap();
+        cx.simulate_click(off.center(), Default::default());
+        cx.run_until_parked();
+        assert!(sheet_shows(cx, "tc-crop-row", "None"));
+        assert_eq!(crop_size(&app, cx), None);
+    }
+
+    #[gpui::test]
+    fn crop_row_and_its_folded_summary_fit_the_inspector(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let (sans, mono) =
+            cx.read_global::<Theme, _>(|t, _| (t.font_sans.clone(), t.font_mono.clone()));
+        app.update(cx, |a, _| {
+            a.media = Some(Arc::new(make_video_fixture(
+                Path::new("clip.mp4"),
+                7680,
+                4320,
+                30,
+                "h264",
+                0,
+                false,
+            )));
+            a.export_rotation_cw = 270;
+            a.export_speed = ExportSpeed::Half;
+            a.strip_metadata = true;
+        });
+        for sz in [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))] {
+            cx.simulate_resize(sz);
+            for aspect in CropAspect::ALL {
+                app.update(cx, |a, cx| {
+                    a.export_adjust_unfolded = true;
+                    a.inspector.export_open_row = Some(SheetRow::Crop);
+                    cx.notify();
+                });
+                set_crop(&app, cx, Some(aspect));
+                for (idx, label) in std::iter::once("Off")
+                    .chain(CropAspect::ALL.map(CropAspect::label))
+                    .enumerate()
+                {
+                    let sel: &'static str = Box::leak(format!("tc-crop-{idx}").into_boxed_str());
+                    let shown = cx.debug_bounds(sel).unwrap().size.width - px(2.0);
+                    let needed =
+                        shape_text_width(cx, label, &sans, px(Theme::TEXT_XS), FontWeight::MEDIUM);
+                    assert!(needed <= shown + px(0.5), "{sz:?}: {label} clipped");
+                }
+
+                app.update(cx, |a, cx| {
+                    a.inspector.export_open_row = None;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let value = app.read_with(cx, |a, _| format_crop(a.crop.unwrap().crop()));
+                let sel: &'static str = Box::leak(format!("tc-crop-row:{value}").into_boxed_str());
+                let shown = cx.debug_bounds(sel).unwrap().size.width;
+                let needed =
+                    shape_text_width(cx, &value, &mono, px(Theme::TEXT_SM), FontWeight::MEDIUM);
+                assert!(needed <= shown + px(0.5), "{sz:?}: {value} clipped");
+            }
+        }
+
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        app.update(cx, |a, _| a.export_adjust_unfolded = false);
+        for (strip, summary) in [
+            (false, "Crop · +270° · 0.5x"),
+            (true, "Crop +270° 0.5x Strip"),
+        ] {
+            app.update(cx, |a, cx| {
+                a.strip_metadata = strip;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let sel: &'static str =
+                Box::leak(format!("exp-adjust-fold:{summary}").into_boxed_str());
+            let shown = cx.debug_bounds(sel).unwrap().size.width;
+            let needed =
+                shape_text_width(cx, summary, &sans, px(Theme::TEXT_SM), FontWeight::MEDIUM);
+            assert!(
+                needed <= shown + px(0.5),
+                "{summary} needs {needed:?}, has {shown:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn c_and_the_video_menu_start_remove_and_bring_back_a_crop(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let menu_label = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                a.video_context_menu_items(false)
+                    .into_iter()
+                    .find_map(|item| match item {
+                        ContextMenuItem::Command { id, label, .. } if id == MENU_TOGGLE_CROP => {
+                            Some(label)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+        };
+        cx.simulate_resize(size(px(960.0), px(640.0)));
+        app.update(cx, |a, cx| {
+            a.split_at_playhead();
+            a.set_export_mode(ExportMode::Lossless);
+            a.inspector.select_tab(InspectorTab::Segments);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(menu_label(cx), "Crop");
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert_eq!(crop_size(&app, cx), Some((1280, 720)));
+        let open_row = cx.debug_bounds("tc-crop-1").expect("the row is open");
+        let receipt = cx.debug_bounds("exp-receipt").unwrap();
+        assert!(open_row.bottom() <= receipt.top(), "and scrolled into view");
+        assert_eq!(menu_label(cx), "Remove crop");
+        cx.simulate_keystrokes("c");
+        cx.run_until_parked();
+        assert_eq!(crop_size(&app, cx), None);
+
+        set_crop(&app, cx, Some(CropAspect::Square));
+        app.update(cx, |a, cx| {
+            a.set_export_mode(ExportMode::Lossless);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(menu_label(cx), "Crop");
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            app.update_in(cx, |a, window, cx| {
+                a.apply_video_context_menu_action(MENU_TOGGLE_CROP, window, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        toggle(cx);
+        assert_eq!(
+            crop_size(&app, cx),
+            Some((720, 720)),
+            "the same crop is back"
+        );
+        assert!(app.read_with(cx, |a, _| a.export_mode == ExportMode::Transcode));
+        toggle(cx);
+        assert_eq!(crop_size(&app, cx), None);
+    }
+
+    #[gpui::test]
+    fn only_a_reencode_export_applies_the_crop(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let submitted = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                let plan = a.edit_export_plan(
+                    Path::new("clip.mp4"),
+                    a.effective_snapshot().unwrap(),
+                    "copy.mp4".into(),
+                );
+                let ExportPlanFingerprint::Edit { crop, .. } = plan else {
+                    unreachable!()
+                };
+                (crop, a.export_picture_dims())
+            })
+        };
+        set_crop(&app, cx, Some(CropAspect::Free));
+        assert_eq!(submitted(cx), (None, (1280, 720)), "the whole picture");
+        set_crop(&app, cx, Some(CropAspect::Square));
+        assert_eq!(submitted(cx), (Some(SQUARE_CROP), (720, 720)));
+
+        for set_aside in ["lossless", "no video", "merge"] {
+            app.update(cx, |a, cx| {
+                match set_aside {
+                    "lossless" => a.set_export_mode(ExportMode::Lossless),
+                    "no video" => {
+                        let video = a.media.as_ref().unwrap().index.primary_video_stream;
+                        a.push_edit(|snap, _| snap.enabled_streams.retain(|&s| s != video));
+                    }
+                    _ => a.merge_queue = Some(MergeQueueState::new(JobGen(1))),
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(submitted(cx), (None, (1280, 720)), "{set_aside}");
+            assert_eq!(app.read_with(cx, |a, _| a.sent_crop_overlay), None);
+            assert_eq!(
+                crop_size(&app, cx),
+                Some((720, 720)),
+                "{set_aside} keeps it"
+            );
+            app.update(cx, |a, cx| {
+                a.set_export_mode(ExportMode::Transcode);
+                a.merge_queue = None;
+                if set_aside == "no video" {
+                    a.undo();
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(submitted(cx).0, Some(SQUARE_CROP), "back after {set_aside}");
+            assert!(app.read_with(cx, |a, _| a.sent_crop_overlay.is_some()));
+        }
+    }
+
+    #[gpui::test]
+    fn a_crop_turns_with_the_picture_and_ends_with_the_document(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [other] = empty_clips(dir.path(), ["other.mp4"]);
+        let (app, cx) = crop_editor(cx);
+        let rect = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| a.crop.unwrap().crop().rect())
+        };
+        set_crop(&app, cx, Some(CropAspect::Free));
+        let (from, to) = (on_picture(cx, 0.0, 0.5), on_picture(cx, 0.25, 0.5));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        let kept = |x, y, width, height| CropRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(rect(cx), kept(320, 0, 960, 720));
+        app.update(cx, |a, _| a.set_export_rotation(90));
+        assert_eq!(rect(cx), kept(0, 320, 720, 960));
+        app.update(cx, |a, _| a.set_export_rotation(270));
+        assert_eq!(rect(cx), kept(0, 0, 720, 960));
+        app.update(cx, |a, _| a.set_export_rotation(0));
+        assert_eq!(rect(cx), kept(320, 0, 960, 720));
+
+        assert!(app.update(cx, |a, _| a.open_media(other)));
+        assert_eq!(crop_size(&app, cx), None);
+    }
+
+    #[gpui::test]
+    fn a_crop_under_the_resolution_cap_does_not_forget_the_cap(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        app.update(cx, |a, cx| {
+            a.set_transcode_resolution(ResolutionCap::P480);
+            cx.notify();
+        });
+        set_crop(&app, cx, Some(CropAspect::Free));
+        let planned_name = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                file_display_name(&a.planned_output_path().unwrap())
+            })
+        };
+        assert!(sheet_shows(cx, "tc-res-row", "480p"));
+        assert!(planned_name(cx).contains("480p"));
+
+        let (from, to) = (on_picture(cx, 0.5, 0.999), on_picture(cx, 0.5, 0.499));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(crop_size(&app, cx), Some((1280, 360)));
+        assert!(sheet_shows(cx, "tc-res-row", "Source · 360p"));
+        assert!(!planned_name(cx).contains("480p"));
+
+        set_crop(&app, cx, None);
+        assert!(sheet_shows(cx, "tc-res-row", "480p"));
+        assert!(planned_name(cx).contains("480p"));
+
+        set_crop(&app, cx, Some(CropAspect::Free));
+        let (from, to) = (on_picture(cx, 0.999, 0.5), on_picture(cx, 0.05, 0.5));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(crop_size(&app, cx), Some((160, 720)));
+        assert!(sheet_shows(cx, "tc-res-row", "480p → 720p"));
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_crop_box_is_a_click_until_it_moves(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::Square));
+        let left = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| a.crop.unwrap().crop().rect().x)
+        };
+        let toggles = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |a, _| std::mem::take(&mut a.play_toggle_requests))
+        };
+        let none = gpui::Modifiers::default();
+        let middle = on_picture(cx, 0.5, 0.5);
+        assert_eq!((left(cx), toggles(cx)), (280, 0));
+
+        cx.simulate_mouse_down(middle, MouseButton::Left, none);
+        assert_eq!(toggles(cx), 0, "a press on the box waits");
+        let nudged = middle + point(px(2.0), px(2.0));
+        cx.simulate_mouse_move(nudged, MouseButton::Left, none);
+        cx.simulate_mouse_up(nudged, MouseButton::Left, none);
+        assert_eq!((left(cx), toggles(cx)), (280, 1), "under 3 px is a click");
+
+        let beside = on_picture(cx, 0.1, 0.5);
+        cx.simulate_mouse_down(beside, MouseButton::Left, none);
+        assert_eq!(toggles(cx), 1);
+        cx.simulate_mouse_up(beside, MouseButton::Left, none);
+        assert_eq!(toggles(cx), 0);
+
+        let quarter = on_picture(cx, 0.625, 0.5);
+        app.update(cx, |a, _| a.set_playing(true));
+        cx.simulate_mouse_down(middle, MouseButton::Left, none);
+        assert!(app.read_with(cx, |a, _| !a.is_paused));
+        cx.simulate_mouse_move(quarter, MouseButton::Left, none);
+        assert!(app.read_with(cx, |a, _| a.is_paused));
+        assert_eq!(left(cx), 440);
+        cx.simulate_mouse_up(quarter, MouseButton::Left, none);
+        assert!(app.read_with(cx, |a, _| !a.is_paused && !a.has_active_pointer_drag()));
+        assert_eq!((left(cx), toggles(cx)), (440, 0));
+
+        let quarter_on = on_picture(cx, 0.75, 0.5);
+        cx.simulate_mouse_down(quarter, MouseButton::Left, none);
+        cx.simulate_mouse_move(quarter_on, MouseButton::Left, none);
+        assert_eq!(left(cx), 560);
+        cx.simulate_keystrokes("escape");
+        assert!(app.read_with(cx, |a, _| !a.is_paused && !a.has_active_pointer_drag()));
+        cx.simulate_mouse_up(quarter_on, MouseButton::Left, none);
+        assert_eq!((left(cx), toggles(cx)), (440, 0));
+
+        app.update(cx, |a, _| a.set_playing(false));
+        cx.simulate_mouse_down(quarter, MouseButton::Left, none);
+        cx.simulate_mouse_move(middle, MouseButton::Left, none);
+        cx.simulate_mouse_move(middle, None, none);
+        assert!(app.read_with(cx, |a, _| a.is_paused && !a.has_active_pointer_drag()));
+        cx.simulate_mouse_up(middle, MouseButton::Left, none);
+        assert_eq!((left(cx), toggles(cx)), (280, 0));
+
+        for click_count in [1, 2] {
+            cx.simulate_event(MouseDownEvent {
+                button: MouseButton::Left,
+                position: middle,
+                modifiers: none,
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button: MouseButton::Left,
+                position: middle,
+                modifiers: none,
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_some()));
+        assert_eq!(left(cx), 280);
+    }
+
+    #[gpui::test]
+    fn the_crop_box_shows_only_its_result_while_it_cannot_be_edited(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let style = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            app.read_with(cx, |a, _| a.sent_crop_overlay.map(|overlay| overlay.style))
+        };
+        let scale = app.read_with(cx, |a, _| f64::from(a.stage_scale));
+        let editing = |dragging| Some(CropOverlayStyle::Editing { scale, dragging });
+        assert_eq!(style(cx), None);
+        set_crop(&app, cx, Some(CropAspect::Square));
+        assert_eq!(style(cx), editing(false));
+
+        cx.simulate_keystrokes("f");
+        assert_eq!(style(cx), Some(CropOverlayStyle::Result), "full screen");
+        cx.simulate_keystrokes("f");
+        assert_eq!(style(cx), editing(false));
+        app.update(cx, |a, _| a.last_video_phys.set((0, 0, 0, 0)));
+
+        let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.6, 0.5));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        assert_eq!(style(cx), editing(true));
+        cx.simulate_keystrokes("p");
+        assert_eq!(style(cx), Some(CropOverlayStyle::Result), "export preview");
+        assert!(!app.read_with(cx, |a, _| a.has_active_pointer_drag()));
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("p");
+        assert_eq!(style(cx), editing(false));
+
+        let _job = app.update(cx, |a, cx| {
+            cx.notify();
+            simulate_export(a, false)
+        });
+        assert_eq!(
+            style(cx),
+            Some(CropOverlayStyle::Result),
+            "a running export"
+        );
+        let locked = crop_size(&app, cx);
+        cx.simulate_keystrokes("c");
+        set_crop(&app, cx, Some(CropAspect::Wide));
+        cx.simulate_mouse_down(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
+        assert_eq!(crop_size(&app, cx), locked);
+        assert_eq!(style(cx), Some(CropOverlayStyle::Result));
+    }
+
+    #[gpui::test]
+    fn a_cropped_export_writes_only_the_box(cx: &mut gpui::TestAppContext) {
+        if !shear_media::has_ffmpeg_sdk() || !has_cli_tool("ffmpeg") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let args = [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=25",
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ];
+        let mut args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+        args.push(clip.as_os_str());
+        ffmpeg_tool("ffmpeg", &args);
+
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| assert!(a.open_media(clip)));
+        poll_until(&app, cx, "the index", |a| !a.indexing_busy);
+        let dest = dir.path().join("square.mp4");
+        app.update(cx, |a, _| {
+            a.set_export_mode(ExportMode::Transcode);
+            a.set_export_rotation(90);
+            a.set_crop_aspect(Some(CropAspect::Square));
+            a.start_export(dest.clone(), &[]);
+            assert!(a.active_export.is_some(), "{}", a.status.line);
+        });
+        poll_until(&app, cx, "the export", |a| a.active_export.is_none());
+        app.read_with(cx, |a, _| assert!(!a.status.is_error, "{}", a.status.line));
+        let saved = index_media_full(&dest, &AtomicBool::new(false)).unwrap();
+        assert_eq!((saved.video_width, saved.video_height), (360, 360));
+        assert_eq!(saved.rotation_deg, 0);
     }
 }
