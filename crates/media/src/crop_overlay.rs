@@ -1,0 +1,193 @@
+//! Draws the crop box over the video. The video is a native window that paints above the app's
+//! own UI, so mpv draws the box, as ASS vector shapes on its OSD.
+
+use std::fmt::Write as _;
+
+use shear_domain::{Crop, PictureArea};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropOverlay {
+    pub crop: Crop,
+    pub style: CropOverlayStyle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CropOverlayStyle {
+    Editing { scale: f64, dragging: bool },
+    Result,
+}
+
+const INK: &str = r"\1c&HEDEBEB&";
+const SHADE: &str = r"\1c&H000000&\1a&H60&";
+const BLACK: &str = r"\1c&H000000&\1a&H00&";
+
+impl CropOverlay {
+    /// The overlay as ASS events, one per line, in units of physical window pixels.
+    #[must_use]
+    pub fn ass_events(&self, area: PictureArea) -> String {
+        let mut out = String::new();
+        if area.is_empty() {
+            return out;
+        }
+        let [left, top, right, bottom] = self.crop.on_screen(area).map(|v| v.round() as i64);
+        let (pic_l, pic_t) = (area.left.round() as i64, area.top.round() as i64);
+        let (pic_r, pic_b) = (
+            (area.left + area.width).round() as i64,
+            (area.top + area.height).round() as i64,
+        );
+        let outside = [
+            (pic_l, pic_t, pic_r, top),
+            (pic_l, bottom, pic_r, pic_b),
+            (pic_l, top, left, bottom),
+            (right, top, pic_r, bottom),
+        ];
+        let (scale, dragging) = match self.style {
+            CropOverlayStyle::Editing { scale, dragging } => (scale, dragging),
+            CropOverlayStyle::Result => {
+                shape(&mut out, BLACK, &outside);
+                return out;
+            }
+        };
+        let unit = |logical: f64| ((logical * scale).round() as i64).max(1);
+        shape(&mut out, SHADE, &outside);
+
+        let hair = unit(1.0);
+        if dragging {
+            let (w, h) = (right - left, bottom - top);
+            let thirds: Vec<_> = (1..3)
+                .flat_map(|i| {
+                    let (x, y) = (left + w * i / 3, top + h * i / 3);
+                    [(x, top, x + hair, bottom), (left, y, right, y + hair)]
+                })
+                .collect();
+            shape(&mut out, &format!(r"{INK}\1a&H90&"), &thirds);
+        }
+
+        let thick = unit(3.0);
+        let arm = unit(18.0).min((right - left) / 3).min((bottom - top) / 3);
+        let (mid_x, mid_y) = ((left + right) / 2, (top + bottom) / 2);
+        shape(
+            &mut out,
+            INK,
+            &[
+                (left, top, right, top + hair),
+                (left, bottom - hair, right, bottom),
+                (left, top, left + hair, bottom),
+                (right - hair, top, right, bottom),
+                (left, top, left + arm, top + thick),
+                (left, top, left + thick, top + arm),
+                (right - arm, top, right, top + thick),
+                (right - thick, top, right, top + arm),
+                (left, bottom - thick, left + arm, bottom),
+                (left, bottom - arm, left + thick, bottom),
+                (right - arm, bottom - thick, right, bottom),
+                (right - thick, bottom - arm, right, bottom),
+                (mid_x - arm / 2, top, mid_x + arm / 2, top + thick),
+                (mid_x - arm / 2, bottom - thick, mid_x + arm / 2, bottom),
+                (left, mid_y - arm / 2, left + thick, mid_y + arm / 2),
+                (right - thick, mid_y - arm / 2, right, mid_y + arm / 2),
+            ],
+        );
+
+        let size = self.crop.rect();
+        let _ = write!(
+            out,
+            r"{{\an7\pos({},{})\fnSegoe UI Semibold\fs{}\bord{}\shad0{INK}\3c&H000000&\3a&H40&}}{} × {}",
+            left + unit(10.0),
+            top + unit(8.0),
+            unit(16.0),
+            unit(1.0),
+            size.width,
+            size.height,
+        );
+        out
+    }
+}
+
+fn shape(out: &mut String, style: &str, rects: &[(i64, i64, i64, i64)]) {
+    let mut path = String::new();
+    for &(l, t, r, b) in rects.iter().filter(|(l, t, r, b)| r > l && b > t) {
+        let _ = write!(path, "m {l} {t} l {r} {t} {r} {b} {l} {b} ");
+    }
+    if !path.is_empty() {
+        let _ = writeln!(
+            out,
+            r"{{\an7\pos(0,0)\bord0\shad0{style}\p1}}{}{{\p0}}",
+            path.trim_end()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shear_domain::CropAspect;
+
+    const FRAME: (u32, u32) = (1920, 1080);
+    const AREA: PictureArea = PictureArea {
+        left: 0.0,
+        top: 100.0,
+        width: 960.0,
+        height: 540.0,
+    };
+    const STILL: CropOverlayStyle = CropOverlayStyle::Editing {
+        scale: 1.0,
+        dragging: false,
+    };
+    const DRAGGING: CropOverlayStyle = CropOverlayStyle::Editing {
+        scale: 1.0,
+        dragging: true,
+    };
+
+    fn events(aspect: CropAspect, style: CropOverlayStyle) -> String {
+        let crop = Crop::new(FRAME, aspect).unwrap();
+        CropOverlay { crop, style }.ass_events(AREA)
+    }
+
+    const BESIDE_THE_SQUARE: [&str; 2] = [
+        "m 0 100 l 210 100 210 640 0 640",
+        "m 750 100 l 960 100 960 640 750 640",
+    ];
+
+    #[test]
+    fn editing_dims_the_picture_outside_the_box_and_labels_its_size() {
+        let events = events(CropAspect::Square, STILL);
+        let shade = events.lines().next().unwrap();
+        assert!(shade.contains(SHADE), "{shade}");
+        assert!(shade.contains(&BESIDE_THE_SQUARE.join(" ")), "{shade}");
+        assert_eq!(shade.matches("m ").count(), 2, "nothing above or below");
+        assert!(events.ends_with("1080 × 1080"));
+    }
+
+    #[test]
+    fn the_result_is_black_outside_the_box_and_draws_nothing_else() {
+        let events = events(CropAspect::Square, CropOverlayStyle::Result);
+        assert_eq!(events.lines().count(), 1, "{events}");
+        assert!(events.contains(r"\1c&H000000&\1a&H00&"), "opaque: {events}");
+        assert!(events.contains(&BESIDE_THE_SQUARE.join(" ")), "{events}");
+        assert_eq!(events.matches("m ").count(), 2);
+        assert!(!events.contains('×'));
+    }
+
+    #[test]
+    fn a_box_over_the_whole_picture_covers_nothing() {
+        assert_eq!(events(CropAspect::Free, CropOverlayStyle::Result), "");
+        assert!(!events(CropAspect::Free, STILL).contains(SHADE));
+    }
+
+    #[test]
+    fn the_grid_shows_only_while_dragging() {
+        let grid = r"\1a&H90&";
+        assert!(!events(CropAspect::Square, STILL).contains(grid));
+        assert!(events(CropAspect::Square, DRAGGING).contains(grid));
+    }
+
+    #[test]
+    fn nothing_is_drawn_before_the_picture_has_a_place() {
+        let crop = Crop::new(FRAME, CropAspect::Square).unwrap();
+        for style in [STILL, DRAGGING, CropOverlayStyle::Result] {
+            let overlay = CropOverlay { crop, style };
+            assert_eq!(overlay.ass_events(PictureArea::default()), "");
+        }
+    }
+}

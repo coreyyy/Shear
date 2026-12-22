@@ -1,3 +1,4 @@
+pub mod crop_overlay;
 pub mod indexer;
 pub mod playback;
 pub mod remuxer;

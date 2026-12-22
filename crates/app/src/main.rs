@@ -6327,6 +6327,7 @@ impl ShearApp {
                     }
                     changed = true;
                 }
+                PlaybackEvent::PictureArea(_) => {}
                 PlaybackEvent::SnapshotSaved { path } => {
                     self.set_transient_status(format!("Saved frame {}", file_display_name(&path)));
                     changed = true;
