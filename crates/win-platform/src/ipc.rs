@@ -14,7 +14,7 @@ mod win_impl {
     use std::time::Duration;
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE, HWND,
+        CloseHandle, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE, HWND, WIN32_ERROR,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
@@ -58,7 +58,11 @@ mod win_impl {
         // SAFETY: `pipe` is a server pipe the caller owns.
         match unsafe { ConnectNamedPipe(pipe, None) } {
             Ok(()) => true,
-            Err(e) => (e.code().0 & 0xFFFF) as u32 == ERROR_PIPE_CONNECTED.0,
+            // With ERROR_NO_DATA the client has already left, and what it wrote can still be read.
+            Err(e) => {
+                let code = WIN32_ERROR((e.code().0 & 0xFFFF) as u32);
+                code == ERROR_PIPE_CONNECTED || code == ERROR_NO_DATA
+            }
         }
     }
 
