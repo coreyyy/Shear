@@ -522,6 +522,7 @@ mod tests {
             ("ui_kit.rs", include_str!("ui_kit.rs")),
             ("timeline.rs", include_str!("timeline.rs")),
             ("main.rs", include_str!("main.rs")),
+            ("settings_window.rs", include_str!("settings_window.rs")),
         ];
         let needle = ".text_size(px(";
         let mut violations = Vec::new();
@@ -550,6 +551,7 @@ mod tests {
             ("ui_kit.rs", include_str!("ui_kit.rs")),
             ("timeline.rs", include_str!("timeline.rs")),
             ("main.rs", include_str!("main.rs")),
+            ("settings_window.rs", include_str!("settings_window.rs")),
         ];
         let needles = ["rgb(", "rgb_hsla(", "hsla("];
         let mut violations = Vec::new();

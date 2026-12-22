@@ -268,6 +268,7 @@ impl Render for PlayerBar {
                 preview,
             )
         };
+        let jump_step = app.read(cx).settings.jump_step.label();
         let ctl = {
             let a = app.read(cx);
             ControlState {
@@ -521,16 +522,19 @@ impl Render for PlayerBar {
                                         )
                                         .child(
                                             control(
-                                                "player-bar-back-5s",
+                                                "player-bar-jump-back",
                                                 &theme,
                                                 Glyph::Rewind,
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip("Back 5 seconds", Some("Alt ←")))
+                                            .tooltip(tooltip(
+                                                format!("Back {jump_step}"),
+                                                Some("Alt ←"),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.act(cx, |a| a.seek_relative_seconds(-5.0));
+                                                    this.act(cx, |a| a.jump(false));
                                                 }),
                                             ),
                                         )
@@ -570,16 +574,19 @@ impl Render for PlayerBar {
                                         )
                                         .child(
                                             control(
-                                                "player-bar-fwd-5s",
+                                                "player-bar-jump-forward",
                                                 &theme,
                                                 Glyph::FastForward,
                                                 false,
                                                 true,
                                             )
-                                            .tooltip(tooltip("Forward 5 seconds", Some("Alt →")))
+                                            .tooltip(tooltip(
+                                                format!("Forward {jump_step}"),
+                                                Some("Alt →"),
+                                            ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
-                                                    this.act(cx, |a| a.seek_relative_seconds(5.0));
+                                                    this.act(cx, |a| a.jump(true));
                                                 }),
                                             ),
                                         )

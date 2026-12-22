@@ -463,6 +463,18 @@ pub const SHEET_COL_GAP: f32 = 8.0;
 /// Single-line inspector spec-sheet row (`84px` label + `8px` gap + flexible control slot).
 #[must_use]
 pub fn sheet_row(theme: &Theme, row_h: f32, label: &'static str, control: impl IntoElement) -> Div {
+    labeled_row(theme, row_h, SHEET_LABEL_WIDTH, label, control)
+}
+
+/// A row with a `label_w` wide label and a flexible control slot.
+#[must_use]
+pub fn labeled_row(
+    theme: &Theme,
+    row_h: f32,
+    label_w: f32,
+    label: &'static str,
+    control: impl IntoElement,
+) -> Div {
     div()
         .w_full()
         .h(px(row_h))
@@ -471,7 +483,7 @@ pub fn sheet_row(theme: &Theme, row_h: f32, label: &'static str, control: impl I
         .gap(px(SHEET_COL_GAP))
         .child(
             div()
-                .w(px(SHEET_LABEL_WIDTH))
+                .w(px(label_w))
                 .flex_none()
                 .whitespace_nowrap()
                 .text_size(px(Theme::TEXT_SM))
@@ -866,14 +878,37 @@ pub fn inspector_tooltip(
     }
 }
 
+/// The native Close caption button, for a titlebar that is `h_full` tall.
+#[must_use]
+pub fn window_close_button(theme: &Theme) -> Stateful<Div> {
+    let hover_bg = theme.win_close_hover;
+    let press_bg = theme.win_close_active;
+    div()
+        .id("win-close")
+        .group("win-close")
+        .w(px(Theme::CAPTION_BUTTON_WIDTH))
+        .h_full()
+        .window_control_area(WindowControlArea::Close)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(press_bg))
+        .child(icon_tinted(
+            Glyph::WinClose,
+            10.0,
+            theme.text_muted,
+            "win-close",
+            theme.on_danger,
+        ))
+}
+
 /// Native Windows 11 Minimize, Maximize/Restore, and Close caption cluster backed by `WindowControlArea`.
 #[must_use]
 pub fn window_caption_controls(theme: &Theme, window: &Window) -> Div {
     let fg = theme.text_muted;
     let fg_hover = theme.text;
-    let close_fg_hover = theme.on_danger;
-    let close_hover_bg = theme.win_close_hover;
-    let close_press_bg = theme.win_close_active;
     let hover_bg = theme.element_hover;
     let press_bg = theme.element_active;
     let max_glyph = if window.is_maximized() {
@@ -917,27 +952,7 @@ pub fn window_caption_controls(theme: &Theme, window: &Window) -> Div {
                 .active(move |s| s.bg(press_bg))
                 .child(icon_tinted(max_glyph, 10.0, fg, "win-max", fg_hover)),
         )
-        .child(
-            div()
-                .id("win-close")
-                .group("win-close")
-                .w(px(Theme::CAPTION_BUTTON_WIDTH))
-                .h_full()
-                .window_control_area(WindowControlArea::Close)
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(close_hover_bg))
-                .active(move |s| s.bg(close_press_bg))
-                .child(icon_tinted(
-                    Glyph::WinClose,
-                    10.0,
-                    fg,
-                    "win-close",
-                    close_fg_hover,
-                )),
-        )
+        .child(window_close_button(theme))
 }
 
 #[must_use]

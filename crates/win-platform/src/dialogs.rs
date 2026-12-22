@@ -212,10 +212,10 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
     use windows::Win32::UI::Shell::{
-        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
-        FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog, ILCreateFromPathW,
-        ILFindLastID, ILFree, IShellItem, SHCreateItemFromParsingName, SHOpenFolderAndSelectItems,
-        SIGDN_FILESYSPATH,
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileOpenDialog,
+        IFileSaveDialog, ILCreateFromPathW, ILFindLastID, ILFree, IShellItem,
+        SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
@@ -301,6 +301,44 @@ mod win_impl {
                 .map_err(|e| PlatformError::Win32(e.to_string()));
             CoTaskMemFree(Some(pwstr.0.cast()));
             path.map(PathBuf::from)
+        }
+    }
+
+    /// The shell item a dialog opens in, or `None` when `dir` is not a folder that exists.
+    fn start_folder_item(dir: &Path) -> Option<IShellItem> {
+        let folder = HSTRING::from(dialog_start_folder(dir)?.as_path());
+        // SAFETY: `folder` is a valid NUL-terminated UTF-16 path that outlives the parsing call.
+        unsafe { SHCreateItemFromParsingName(&folder, None::<&IBindCtx>) }.ok()
+    }
+
+    pub fn choose_folder_dialog(
+        owner_hwnd: isize,
+        initial_dir: Option<&Path>,
+    ) -> Result<Option<PathBuf>, PlatformError> {
+        let _com = ComGuard::init();
+        // SAFETY: Creates standard Windows Shell FileOpenDialog COM object.
+        let dialog: IFileOpenDialog =
+            unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL) }
+                .map_err(|e| PlatformError::Win32(format!("FileOpenDialog: {e}")))?;
+
+        // SAFETY: Configures the dialog to pick a real folder and displays it modally.
+        unsafe {
+            if let Some(folder) = initial_dir.and_then(start_folder_item) {
+                let _ = dialog.SetFolder(&folder);
+            }
+            let _ = dialog.SetTitle(w!("Choose export folder"));
+            let opts = dialog.GetOptions().unwrap_or_default();
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .map_err(|e| PlatformError::Win32(format!("SetOptions: {e}")))?;
+            let owner = (owner_hwnd != 0).then_some(HWND(owner_hwnd as *mut _));
+            if dialog.Show(owner).is_err() {
+                return Ok(None);
+            }
+            let item = dialog
+                .GetResult()
+                .map_err(|e| PlatformError::Win32(format!("GetResult: {e}")))?;
+            shell_item_to_path(&item).map(Some)
         }
     }
 
@@ -396,18 +434,11 @@ mod win_impl {
 
         let name_h = HSTRING::from(suggested_name);
         let ext_h = HSTRING::from(default_ext.trim_start_matches('.'));
-        let folder_h = initial_dir
-            .and_then(dialog_start_folder)
-            .map(|dir| HSTRING::from(dir.as_path()));
 
-        // SAFETY: Configures save dialog options and retrieves chosen file path. `folder_h` is a
-        // valid NUL-terminated UTF-16 path that outlives the parsing call.
+        // SAFETY: Configures save dialog options and retrieves chosen file path.
         unsafe {
             // Without a folder the dialog opens wherever the last save went.
-            if let Some(folder_h) = &folder_h
-                && let Ok(folder) =
-                    SHCreateItemFromParsingName::<_, _, IShellItem>(folder_h, None::<&IBindCtx>)
-            {
+            if let Some(folder) = initial_dir.and_then(start_folder_item) {
                 let _ = dialog.SetFolder(&folder);
             }
             let _ = dialog.SetTitle(title);
@@ -696,12 +727,16 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    choose_output_path_dialog, confirm_cancel_export_dialog, confirm_discard_edits_dialog,
-    confirm_leave_merge_dialog, confirm_overwrite_dialog, default_cut_output_path,
-    open_media_dialog, open_media_files_dialog, reveal_in_explorer, save_media_dialog,
-    save_png_dialog, show_error_dialog,
+    choose_folder_dialog, choose_output_path_dialog, confirm_cancel_export_dialog,
+    confirm_discard_edits_dialog, confirm_leave_merge_dialog, confirm_overwrite_dialog,
+    default_cut_output_path, open_media_dialog, open_media_files_dialog, reveal_in_explorer,
+    save_media_dialog, save_png_dialog, show_error_dialog,
 };
 
+#[cfg(not(windows))]
+pub fn choose_folder_dialog(_: isize, _: Option<&Path>) -> Result<Option<PathBuf>, PlatformError> {
+    Ok(None)
+}
 #[cfg(not(windows))]
 pub fn open_media_dialog(_: isize) -> Result<Option<PathBuf>, PlatformError> {
     Ok(None)
