@@ -13,7 +13,12 @@ pub struct CropOverlay {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CropOverlayStyle {
-    Editing { scale: f64, dragging: bool },
+    Editing {
+        scale: f64,
+        dragging: bool,
+        /// The axes on which the box has snapped to the picture's middle.
+        snapped: (bool, bool),
+    },
     Result,
 }
 
@@ -41,8 +46,12 @@ impl CropOverlay {
             (pic_l, top, left, bottom),
             (right, top, pic_r, bottom),
         ];
-        let (scale, dragging) = match self.style {
-            CropOverlayStyle::Editing { scale, dragging } => (scale, dragging),
+        let (scale, dragging, snapped) = match self.style {
+            CropOverlayStyle::Editing {
+                scale,
+                dragging,
+                snapped,
+            } => (scale, dragging, snapped),
             CropOverlayStyle::Result => {
                 shape(&mut out, BLACK, &outside);
                 return out;
@@ -62,6 +71,14 @@ impl CropOverlay {
                 .collect();
             shape(&mut out, &format!(r"{INK}\1a&H90&"), &thirds);
         }
+
+        let (x, y) = ((pic_l + pic_r) / 2, (pic_t + pic_b) / 2);
+        let middles = [
+            snapped.0.then_some((x, pic_t, x + hair, pic_b)),
+            snapped.1.then_some((pic_l, y, pic_r, y + hair)),
+        ];
+        let middles: Vec<_> = middles.into_iter().flatten().collect();
+        shape(&mut out, INK, &middles);
 
         let thick = unit(3.0);
         let arm = unit(18.0).min((right - left) / 3).min((bottom - top) / 3);
@@ -133,10 +150,12 @@ mod tests {
     const STILL: CropOverlayStyle = CropOverlayStyle::Editing {
         scale: 1.0,
         dragging: false,
+        snapped: (false, false),
     };
     const DRAGGING: CropOverlayStyle = CropOverlayStyle::Editing {
         scale: 1.0,
         dragging: true,
+        snapped: (false, false),
     };
 
     fn events(aspect: CropAspect, style: CropOverlayStyle) -> String {
@@ -180,6 +199,25 @@ mod tests {
         let grid = r"\1a&H90&";
         assert!(!events(CropAspect::SQUARE, STILL).contains(grid));
         assert!(events(CropAspect::SQUARE, DRAGGING).contains(grid));
+    }
+
+    #[test]
+    fn a_snapped_axis_shows_a_line_through_the_whole_picture() {
+        let lines = |snapped| {
+            let style = CropOverlayStyle::Editing {
+                scale: 1.0,
+                dragging: true,
+                snapped,
+            };
+            let events = events(CropAspect::SQUARE, style);
+            [
+                events.contains("m 480 100 l 481 100 481 640 480 640"),
+                events.contains("m 0 370 l 960 370 960 371 0 371"),
+            ]
+        };
+        assert_eq!(lines((false, false)), [false, false]);
+        assert_eq!(lines((true, false)), [true, false]);
+        assert_eq!(lines((false, true)), [false, true]);
     }
 
     #[test]

@@ -1,8 +1,9 @@
-use gpui::{CursorStyle, Pixels, Point};
-use shear_domain::{Crop, CropHandle, CropRect, Edge, PictureArea};
+use gpui::{CursorStyle, Modifiers, Pixels, Point};
+use shear_domain::{Crop, CropHandle, CropRect, DragRules, Edge, PictureArea};
 
 const HANDLE_REACH: f64 = 12.0;
 const DRAG_THRESHOLD: f64 = 3.0;
+const SNAP_REACH: f64 = 6.0;
 
 /// The crop as an edit in the history, which leaves out the export rotation. The crop keeps the
 /// rotation it was made at, so turning the picture back brings the same box back.
@@ -50,6 +51,7 @@ pub(crate) enum CropGrip {
     Dragging {
         press: Press,
         crop: Crop,
+        snapped: (bool, bool),
         was_playing: bool,
     },
 }
@@ -104,9 +106,19 @@ impl CropGrip {
         }
     }
 
+    /// The axes on which a moved box sits in the picture's middle, unless snapping is off.
+    pub(crate) fn snapped(&self) -> (bool, bool) {
+        match self {
+            Self::Dragging { snapped, .. } => *snapped,
+            _ => (false, false),
+        }
+    }
+
+    /// Whether the cursor changed.
     pub(crate) fn hover(&mut self, crop: Crop, position: Point<Pixels>, stage: &Stage) -> bool {
-        let grip = stage.hit(crop, position).map_or(Self::Away, Self::Over);
-        std::mem::replace(self, grip) != grip
+        let cursor = self.cursor();
+        *self = stage.hit(crop, position).map_or(Self::Away, Self::Over);
+        self.cursor() != cursor
     }
 
     pub(crate) fn press(&mut self, crop: Crop, position: Point<Pixels>, stage: &Stage) -> bool {
@@ -123,6 +135,7 @@ impl CropGrip {
     pub(crate) fn drag_to(
         &mut self,
         position: Point<Pixels>,
+        modifiers: Modifiers,
         stage: &Stage,
         playing: bool,
     ) -> bool {
@@ -141,9 +154,27 @@ impl CropGrip {
         {
             return false;
         }
+        let snaps = press.handle == CropHandle::Move && !modifiers.alt;
+        let rules = DragRules {
+            keep_proportions: modifiers.shift,
+            from_middle: modifiers.alt,
+            snap_reach: if snaps {
+                stage.physical(SNAP_REACH)
+            } else {
+                0.0
+            },
+        };
+        let crop = press
+            .crop
+            .dragged(press.handle, delta, stage.picture, rules);
         *self = Self::Dragging {
             press,
-            crop: press.crop.dragged(press.handle, delta, stage.picture),
+            crop,
+            snapped: if snaps {
+                crop.is_centred()
+            } else {
+                (false, false)
+            },
             was_playing,
         };
         *self != before
@@ -166,6 +197,7 @@ impl CropGrip {
                 press,
                 crop,
                 was_playing,
+                ..
             } => (press, Some((crop, was_playing))),
         };
         *self = Self::Over(press.handle);
@@ -181,6 +213,7 @@ impl CropGrip {
         match handle {
             CropHandle::Move if self.dragged_crop().is_some() => CursorStyle::ClosedHand,
             CropHandle::Move => CursorStyle::OpenHand,
+            CropHandle::Draw(..) => CursorStyle::Crosshair,
             CropHandle::Horizontal(_) => CursorStyle::ResizeLeftRight,
             CropHandle::Vertical(_) => CursorStyle::ResizeUpDown,
             CropHandle::Corner(Edge::Near, Edge::Near)

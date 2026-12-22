@@ -8438,6 +8438,7 @@ impl ShearApp {
                 CropOverlayStyle::Editing {
                     scale: f64::from(self.stage_scale),
                     dragging: self.crop_grip.dragged_crop().is_some(),
+                    snapped: self.crop_grip.snapped(),
                 }
             } else {
                 CropOverlayStyle::Result
@@ -8468,7 +8469,11 @@ impl ShearApp {
                 .is_some_and(|crop| self.crop_grip.press(crop, position, &stage))
     }
 
-    fn crop_pointer_moved(&mut self, position: gpui::Point<Pixels>) -> bool {
+    fn crop_pointer_moved(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        modifiers: gpui::Modifiers,
+    ) -> bool {
         if !self.crop_is_editable() {
             return false;
         }
@@ -8481,7 +8486,7 @@ impl ShearApp {
                     .is_some_and(|crop| self.crop_grip.hover(crop, position, &stage));
         }
         let was_dragging = self.crop_grip.dragged_crop().is_some();
-        let changed = self.crop_grip.drag_to(position, &stage, playing);
+        let changed = self.crop_grip.drag_to(position, modifiers, &stage, playing);
         if playing && !was_dragging && self.crop_grip.dragged_crop().is_some() {
             // During playback mpv redraws the box only with the next video frame, so it would
             // trail the pointer.
@@ -19877,9 +19882,9 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 &[Key("I"), Sep("/"), Key("O"), Sep("/"), Gesture("Drag")],
             ),
             (
-                "Crop video / swap sides",
+                "Crop / swap sides / draw",
                 false,
-                &[Key("C"), Sep("/"), Key("X")],
+                &[Key("C"), Sep("/"), Key("X"), Sep("/"), Gesture("Drag")],
             ),
             (
                 "Move crop (Shift for 10 px)",
@@ -19892,7 +19897,11 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 &[Key("S"), Sep("/"), Key("A"), Sep("/"), Key("M")],
             ),
             ("Context menu", false, &[Gesture("Right-click")]),
-            ("Bypass snapping", false, &[Gesture("Hold"), Key("Alt")]),
+            (
+                "Snapping off / crop from middle",
+                false,
+                &[Gesture("Hold"), Key("Alt")],
+            ),
             (
                 "Reorder / remove clip",
                 false,
@@ -19905,7 +19914,11 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Gesture("Drag"), Sep("/"), Key("Shift"), Gesture("Scroll")],
             ),
-            ("Fine scrub", false, &[Key("Shift"), Gesture("Drag")]),
+            (
+                "Fine scrub / keep crop shape",
+                false,
+                &[Key("Shift"), Gesture("Drag")],
+            ),
             (
                 "Zoom / fit",
                 false,
@@ -21012,7 +21025,7 @@ impl Render for ShearApp {
                     }
                     return;
                 }
-                if this.crop_pointer_moved(ev.position) {
+                if this.crop_pointer_moved(ev.position, ev.modifiers) {
                     cx.notify();
                 }
                 if this.handle_active_drag_move(ev.position.x, ev.modifiers.alt, ev.modifiers.shift)
@@ -38319,6 +38332,93 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shift_and_alt_change_a_crop_drag_from_the_next_move_on(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        set_crop(&app, cx, Some(CropAspect::Free));
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                let CropRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                } = a.shown_crop().unwrap().rect();
+                let snapped = match a.sent_crop_overlay.unwrap().style {
+                    CropOverlayStyle::Editing { snapped, .. } => snapped,
+                    CropOverlayStyle::Result => unreachable!(),
+                };
+                ((x, y, width, height), snapped)
+            })
+        };
+        let none = gpui::Modifiers::default();
+        let (shift, alt) = (gpui::Modifiers::shift(), gpui::Modifiers::alt());
+        let left = Some(MouseButton::Left);
+
+        let (from, to) = (on_picture(cx, 0.78, 0.5), on_picture(cx, 0.68, 0.5));
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        for (modifiers, size) in [
+            (none, (280, 0, 592, 720)),
+            (shift, (280, 64, 592, 592)),
+            (alt, (408, 0, 464, 720)),
+            (shift | alt, (408, 128, 464, 464)),
+        ] {
+            cx.simulate_mouse_move(to, left, modifiers);
+            assert_eq!(shown(cx), (size, (false, false)), "{modifiers:?}");
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, none);
+        let placed = (408, 128, 464, 464);
+        assert_eq!(shown(cx), (placed, (false, false)));
+
+        let middle = on_picture(cx, 0.5, 0.5);
+        let up = middle - point(px(0.0), px(3.5));
+        cx.simulate_mouse_down(middle, MouseButton::Left, none);
+        cx.simulate_mouse_move(up, left, none);
+        assert_eq!(shown(cx), (placed, (true, true)), "held by the middle");
+        cx.simulate_mouse_move(up, left, alt);
+        let ((x, y, ..), snapped) = shown(cx);
+        assert!(x == 408 && y < 128, "Alt lets go of it");
+        assert_eq!(snapped, (false, false));
+        cx.simulate_mouse_move(up - point(px(20.0), px(0.0)), left, none);
+        assert_eq!(shown(cx).1, (false, true));
+        cx.simulate_mouse_up(up, MouseButton::Left, none);
+        assert_eq!(shown(cx).1, (false, false), "no line after the drag");
+    }
+
+    #[gpui::test]
+    fn a_drag_inside_the_whole_picture_draws_a_new_crop(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::Free));
+        let whole = history_state(&app, cx);
+        let cursor = |cx: &mut gpui::VisualTestContext| {
+            let inside = on_picture(cx, 0.4, 0.5);
+            cx.simulate_mouse_move(inside, None, Default::default());
+            app.read_with(cx, |a, _| a.crop_grip.cursor())
+        };
+        assert_eq!(cursor(cx), gpui::CursorStyle::Crosshair);
+        let (from, to) = (on_picture(cx, 0.5, 0.75), on_picture(cx, 0.25, 0.25));
+        cx.simulate_click(from, Default::default());
+        assert_eq!(app.read_with(cx, |a, _| a.play_toggle_requests), 1);
+        assert_eq!(history_state(&app, cx), whole, "a click only plays");
+
+        drag_crop(cx, from, to);
+        let drawn = CropRect {
+            x: 320,
+            y: 180,
+            width: 320,
+            height: 360,
+        };
+        assert_eq!(
+            history_state(&app, cx).2,
+            Some((CropAspect::Free, drawn)),
+            "back from where the button went down"
+        );
+        assert_eq!(cursor(cx), gpui::CursorStyle::OpenHand);
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(history_state(&app, cx), whole);
+    }
+
+    #[gpui::test]
     fn a_crop_made_while_indexing_survives_the_full_index(cx: &mut gpui::TestAppContext) {
         let (app, cx) = crop_editor(cx);
         let (tx, rx) = mpsc::channel();
@@ -38543,7 +38643,13 @@ mod tests {
             app.read_with(cx, |a, _| a.sent_crop_overlay.map(|overlay| overlay.style))
         };
         let scale = app.read_with(cx, |a, _| f64::from(a.stage_scale));
-        let editing = |dragging| Some(CropOverlayStyle::Editing { scale, dragging });
+        let editing = |dragging| {
+            Some(CropOverlayStyle::Editing {
+                scale,
+                dragging,
+                snapped: (false, false),
+            })
+        };
         assert_eq!(style(cx), None);
         set_crop(&app, cx, Some(CropAspect::SQUARE));
         assert_eq!(style(cx), editing(false));

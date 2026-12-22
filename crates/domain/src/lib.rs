@@ -16,7 +16,7 @@ pub use container::{
     CompatibilityFix, CompatibilityIssue, ContainerFormat, IssueSeverity,
     check_export_compatibility, check_lossless_export_compatibility, effective_export_streams,
 };
-pub use crop::{Crop, CropAspect, CropHandle, CropRatio, CropRect, Edge, PictureArea};
+pub use crop::{Crop, CropAspect, CropHandle, CropRatio, CropRect, DragRules, Edge, PictureArea};
 pub use error::DomainError;
 pub use index::{
     ChapterInfo, FrameEntry, GopKind, MediaIndex, RawFrameInput, StreamInfo, StreamKind,
