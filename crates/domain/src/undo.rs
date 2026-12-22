@@ -34,7 +34,6 @@ impl<T: Clone + PartialEq> UndoStack<T> {
         &mut self.history[self.cursor]
     }
 
-    /// Edits every snapshot in place, keeping the steps and the position among them.
     pub fn rewrite(&mut self, edit: impl FnMut(&mut T)) {
         self.history.iter_mut().for_each(edit);
     }

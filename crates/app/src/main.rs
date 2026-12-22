@@ -1606,7 +1606,6 @@ fn format_source_video_codec(codec: &str) -> String {
     }
 }
 
-/// The crop as the field on the Crop row takes it.
 fn crop_as_typed(crop: Crop) -> String {
     let CropRect { width, height, .. } = crop.rect();
     match crop.aspect() {
@@ -2789,12 +2788,10 @@ enum SheetRow {
     AdjustCollapsed,
 }
 
-/// A segment of the Crop row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CropChoice {
     Off,
     Preset(CropAspect),
-    /// Opens the field for any other ratio or size.
     Typed,
 }
 
@@ -3383,7 +3380,6 @@ fn build_context_menu_items(
     }
 }
 
-/// The crop on the video, as far as the video menu is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CropItems {
     Off,
@@ -8270,7 +8266,6 @@ impl ShearApp {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// The crop typed into the open field, or why it is refused.
     fn typed_crop(&self, ed: &FieldEditor) -> Result<Crop, String> {
         let crop = self
             .saved_crop()
@@ -8283,7 +8278,6 @@ impl ShearApp {
         crop::typed_crop(&ed.text, crop)
     }
 
-    /// Why the open field cannot be used as it is.
     fn field_error(&self) -> Option<String> {
         let ed = self.inspector.field_edit.as_ref()?;
         match ed.field {
@@ -8402,7 +8396,8 @@ impl ShearApp {
         }
     }
 
-    /// The edit that puts `crop` on the picture as it is turned now.
+    /// Reuses the saved edit when it already shows `crop`, so turning the picture back still brings
+    /// its exact box back.
     fn crop_edit_for(&self, crop: Crop) -> CropEdit {
         let rotation_cw = self.export_rotation_cw;
         self.saved_crop()
@@ -8417,7 +8412,6 @@ impl ShearApp {
         self.push_crop(self.crop_edit_for(crop));
     }
 
-    /// The crop that keys and menu items may change now.
     fn editable_crop(&self) -> Option<Crop> {
         self.shown_crop()
             .filter(|_| self.crop_is_editable() && !self.has_active_pointer_drag())
@@ -38335,7 +38329,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// What Undo and Redo step through: the first segment, the pins and the crop.
     fn history_state(
         app: &gpui::Entity<ShearApp>,
         cx: &gpui::VisualTestContext,

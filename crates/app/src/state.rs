@@ -15,7 +15,6 @@ pub const MAX_ZOOM_THUMB_TILES: usize = 256;
 pub const MAX_TIMECODE_LEN: usize = 16;
 pub const MAX_SIZE_LIMIT_MB: u32 = 9_999;
 
-/// The row of the export sheet that a [`FieldEditor`] types into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SheetField {
     SizeLimit,

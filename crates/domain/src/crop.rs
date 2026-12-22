@@ -147,7 +147,6 @@ pub enum Edge {
     Far,
 }
 
-/// What the modifier keys ask of a drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DragRules {
     /// A free box keeps the proportions it has, and a new one is square.
@@ -257,14 +256,12 @@ impl Crop {
         }
     }
 
-    /// The whole picture with no set shape.
     #[must_use]
     pub fn reset(self) -> Self {
         Self::new(self.frame, CropAspect::Free).unwrap_or(self)
     }
 
-    /// Swaps width and height about the box's middle. A box that no longer fits becomes the
-    /// largest one of its new shape.
+    /// A box that no longer fits becomes the largest one of its new shape.
     #[must_use]
     pub fn swapped(self) -> Self {
         let limit = even_size(self.frame);
@@ -285,7 +282,6 @@ impl Crop {
         self.resized(size, aspect)
     }
 
-    /// Moves the box by pixels of the picture, as far as the picture lets it.
     #[must_use]
     pub fn moved(self, (dx, dy): (f64, f64)) -> Self {
         let limit = even_size(self.frame);
@@ -391,7 +387,7 @@ impl Crop {
         })
     }
 
-    /// Which axes have the box in the picture's middle with room to leave it.
+    /// An axis the box fills does not count.
     #[must_use]
     pub fn is_centred(&self) -> (bool, bool) {
         let limit = even_size(self.frame);

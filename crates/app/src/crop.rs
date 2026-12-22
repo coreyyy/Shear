@@ -45,7 +45,6 @@ impl CropEdit {
     }
 }
 
-/// The crop a typed ratio or size makes of `crop`, or why it makes none.
 pub(crate) fn typed_crop(text: &str, crop: Crop) -> Result<Crop, String> {
     if text.contains(':') {
         let ratio = CropRatio::parse(text).ok_or("Enter a ratio from 1:4 to 4:1")?;
@@ -133,7 +132,6 @@ impl CropGrip {
         }
     }
 
-    /// The axes on which a moved box sits in the picture's middle, unless snapping is off.
     pub(crate) fn snapped(&self) -> (bool, bool) {
         match self {
             Self::Dragging { snapped, .. } => *snapped,
