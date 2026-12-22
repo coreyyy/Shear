@@ -9314,6 +9314,7 @@ impl ShearApp {
                                 plan: job_plan,
                                 speed,
                                 rotation_cw_deg,
+                                crop: None,
                                 strip_metadata,
                             };
                             let export_report = match export_transcode_to_path_with_report(

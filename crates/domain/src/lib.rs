@@ -1,4 +1,5 @@
 pub mod container;
+pub mod crop;
 pub mod error;
 pub mod index;
 pub mod merge;
@@ -15,6 +16,7 @@ pub use container::{
     CompatibilityFix, CompatibilityIssue, ContainerFormat, IssueSeverity,
     check_export_compatibility, check_lossless_export_compatibility, effective_export_streams,
 };
+pub use crop::{Crop, CropAspect, CropHandle, CropRect, Edge, PictureArea};
 pub use error::DomainError;
 pub use index::{
     ChapterInfo, FrameEntry, GopKind, MediaIndex, RawFrameInput, StreamInfo, StreamKind,
@@ -45,10 +47,10 @@ pub use timeline_math::{
     resolve_pixel_snap, step_preview_playback, step_preview_playback_from,
 };
 pub use transcode::{
-    AvailableEncoders, CutAccuracy, ExportMode, FrameRateCap, PlanError, QualityLevel,
-    RateControlMode, ResolutionCap, ResolvedAudioPlan, ResolvedRateControl, SIZE_LIMIT_LADDER_MB,
-    TranscodeAudioMode, TranscodeConfig, TranscodePlan, VideoCodecChoice,
-    can_passthru_audio_in_mp4, max_duration_for_limit_sec, plan_transcode,
+    AvailableEncoders, CutAccuracy, ExportMode, FrameRateCap, MIN_ENCODED_SIDE, PlanError,
+    QualityLevel, RateControlMode, ResolutionCap, ResolvedAudioPlan, ResolvedRateControl,
+    SIZE_LIMIT_LADDER_MB, TranscodeAudioMode, TranscodeConfig, TranscodePlan, VideoCodecChoice,
+    can_passthru_audio_in_mp4, encodable_height, max_duration_for_limit_sec, plan_transcode,
     smallest_fitting_limit_mb,
 };
 pub use undo::UndoStack;

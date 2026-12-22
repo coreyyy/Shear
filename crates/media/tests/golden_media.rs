@@ -6,7 +6,7 @@ use std::sync::{Once, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use shear_domain::{
-    CompatibilityFix, ContainerFormat, CutMode, CutWarning, DEFAULT_WAVEFORM_CAP_BYTES,
+    CompatibilityFix, ContainerFormat, CropRect, CutMode, CutWarning, DEFAULT_WAVEFORM_CAP_BYTES,
     ExportSpeed, FrameIndex, FrameRateCap, GopKind, IssueSeverity, JobGen, MergeClipEntry,
     OutputPolicy, QualityLevel, RequestedRange, ResolutionCap, ResolvedAudioPlan,
     ResolvedRateControl, SpeedAudioPolicy, StreamIndex, StreamKind, ThumbKey, TranscodeAudioMode,
@@ -4814,6 +4814,7 @@ fn golden_transcode_frame_accurate_mid_gop_cut() {
             plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &out,
@@ -4906,6 +4907,7 @@ fn golden_transcode_discord_20mb_and_50mb_respect_ceiling() {
                 plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &out,
@@ -4989,6 +4991,7 @@ fn golden_transcode_discord_20mb_and_50mb_respect_ceiling() {
             plan: retry_plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &retry_out,
@@ -5082,6 +5085,7 @@ fn golden_transcode_quality_720p_with_audio_passthru() {
             plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &out,
@@ -5137,6 +5141,7 @@ fn golden_transcode_quality_720p_with_audio_passthru() {
             plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &stitched_out,
@@ -5225,6 +5230,7 @@ fn golden_transcode_hevc_and_av1_when_gpu_supported() {
                 plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &out,
@@ -5278,6 +5284,7 @@ fn golden_transcode_hevc_and_av1_when_gpu_supported() {
                 plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &out,
@@ -5376,6 +5383,7 @@ fn golden_transcode_speed_2x_mp4() {
             plan: plan_1x,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &mp4_1x,
@@ -5393,6 +5401,7 @@ fn golden_transcode_speed_2x_mp4() {
             plan: plan_2x,
             speed: ExportSpeed::Double,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &mp4_2x,
@@ -5500,6 +5509,7 @@ fn golden_transcode_hdr10_tonemaps_to_sdr_bt709() {
                 plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &out,
@@ -5607,6 +5617,7 @@ fn golden_transcode_rgb_matrix_source_drops_identity_matrix() {
                 plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &out,
@@ -5628,6 +5639,295 @@ fn golden_transcode_rgb_matrix_source_drops_identity_matrix() {
             "4:2:0 {codec:?} output must not claim the RGB identity matrix:\n{probe}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct RgbFrame {
+    width: usize,
+    height: usize,
+    data: Vec<u8>,
+}
+
+impl RgbFrame {
+    fn decode(ffmpeg: &Path, ffprobe: &Path, media: &Path, at_sec: f64) -> Self {
+        let side = |key| ffprobe_numbers(ffprobe, media, "v:0", "stream", key)[0] as usize;
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-ss", &at_sec.to_string(), "-i"])
+            .arg(media)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .expect("run ffmpeg");
+        let frame = Self {
+            width: side("width"),
+            height: side("height"),
+            data: out.stdout,
+        };
+        assert_eq!(
+            frame.data.len(),
+            frame.width * frame.height * 3,
+            "{} at {at_sec}s: {}",
+            media.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        frame
+    }
+
+    fn colour(&self, x: usize, y: usize) -> &'static str {
+        let at = (y * self.width + x) * 3;
+        match [0, 1, 2].map(|channel| self.data[at + channel] > 128) {
+            [true, false, false] => "red",
+            [false, true, false] => "lime",
+            [false, false, true] => "blue",
+            [true, true, false] => "yellow",
+            _ => "other",
+        }
+    }
+
+    fn assert_quadrants(&self, split: (usize, usize), colours: [&str; 4], what: &str) {
+        let around = |middle: usize, len: usize| [[4, middle - 6], [middle + 6, len - 5]];
+        let (xs, ys) = (around(split.0, self.width), around(split.1, self.height));
+        for (idx, colour) in colours.into_iter().enumerate() {
+            for x in xs[idx % 2] {
+                for y in ys[idx / 2] {
+                    assert_eq!(self.colour(x, y), colour, "{what}: at {x},{y}");
+                }
+            }
+        }
+    }
+}
+
+fn quadrant_clip(ffmpeg: &Path, out: &Path, size: (u32, u32), args: &[&str]) {
+    let (w, h) = (size.0 / 2, size.1 / 2);
+    let tile = |colour: &str, name: &str| format!("color={colour}:size={w}x{h}:rate=30[{name}]");
+    let graph = [
+        tile("red", "a"),
+        tile("lime", "b"),
+        tile("blue", "c"),
+        tile("yellow", "d"),
+        "[a][b]hstack[t];[c][d]hstack[u];[t][u]vstack".to_owned(),
+    ]
+    .join(";");
+    let mut all = vec!["-f", "lavfi", "-i", &graph, "-t", "1", "-c:v", "libx264"];
+    all.extend(["-pix_fmt", "yuv420p", "-g", "15"]);
+    all.extend(args);
+    let out = out.to_str().unwrap();
+    all.push(out);
+    run_ffmpeg(ffmpeg, &all);
+}
+
+fn export_cropped(
+    src: &Path,
+    out: &Path,
+    crop: CropRect,
+    rotation_cw_deg: i32,
+    config: TranscodeConfig,
+) -> Result<(), MediaError> {
+    let cancel = AtomicBool::new(false);
+    let full = index_media_full(src, &cancel).expect("index the quadrant clip");
+    let plan = plan_transcode(
+        config,
+        full.index.duration.to_seconds(),
+        crop.width,
+        crop.height,
+        false,
+        None,
+        ExportSpeed::Normal,
+        probe_available_encoders(),
+    )
+    .expect("plan the cropped transcode");
+    let joins = export_transcode_to_path(
+        &full.index,
+        src,
+        &[RequestedRange::new(FrameIndex(0), FrameIndex(full.index.frame_count())).unwrap()],
+        &[full.index.primary_video_stream],
+        TranscodeExportOptions {
+            plan,
+            speed: ExportSpeed::Normal,
+            rotation_cw_deg,
+            crop: Some(crop),
+            strip_metadata: false,
+        },
+        out,
+        &cancel,
+        |_| {},
+    )?;
+    verify_staged_file(out, &joins).expect("verify the cropped transcode");
+    Ok(())
+}
+
+const fn crop_rect(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+    CropRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+fn golden_transcode_crop_keeps_the_box_after_rotation_and_before_the_resolution_cap() {
+    if !ensure_media_runtime() {
+        return;
+    }
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg_cli(), ffprobe_cli()) else {
+        return;
+    };
+    let dir = temp_test_dir("transcode_crop");
+    let small = dir.join("small.mp4");
+    quadrant_clip(&ffmpeg, &small, (640, 480), &[]);
+    let large = dir.join("large.mp4");
+    quadrant_clip(&ffmpeg, &large, (1280, 960), &[]);
+    let out = dir.join("out.mp4");
+    let check = |src: &Path, crop, rotation, max_resolution, size, split, colours, what: &str| {
+        let config = TranscodeConfig {
+            max_resolution,
+            ..Default::default()
+        };
+        export_cropped(src, &out, crop, rotation, config).expect(what);
+        let frame = RgbFrame::decode(&ffmpeg, &ffprobe, &out, 0.5);
+        assert_eq!((frame.width, frame.height), size, "{what}");
+        frame.assert_quadrants(split, colours, what);
+    };
+
+    check(
+        &small,
+        crop_rect(200, 60, 320, 240),
+        0,
+        ResolutionCap::Source,
+        (320, 240),
+        (120, 180),
+        ["red", "lime", "blue", "yellow"],
+        "crop",
+    );
+    check(
+        &small,
+        crop_rect(100, 200, 320, 300),
+        90,
+        ResolutionCap::Source,
+        (320, 300),
+        (140, 120),
+        ["blue", "red", "yellow", "lime"],
+        "crop and rotation",
+    );
+    check(
+        &large,
+        crop_rect(100, 200, 960, 720),
+        0,
+        ResolutionCap::P480,
+        (640, 480),
+        (360, 187),
+        ["red", "lime", "blue", "yellow"],
+        "crop and cap",
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn golden_transcode_thin_crop_under_a_cap_stays_large_enough_for_every_encoder() {
+    if !ensure_media_runtime() {
+        return;
+    }
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg_cli(), ffprobe_cli()) else {
+        return;
+    };
+    let dir = temp_test_dir("transcode_thin_crop");
+    let src = dir.join("quadrants.mp4");
+    quadrant_clip(&ffmpeg, &src, (1280, 960), &[]);
+    let out = dir.join("out.mp4");
+    let encoders = probe_available_encoders();
+    for codec in VideoCodecChoice::ALL {
+        if !encoders.supports_codec(codec) {
+            continue;
+        }
+        let config = TranscodeConfig {
+            codec,
+            max_resolution: ResolutionCap::P480,
+            ..Default::default()
+        };
+        for (crop, size) in [
+            (crop_rect(600, 0, 160, 960), (160, 960)),
+            (crop_rect(560, 60, 200, 900), (160, 720)),
+        ] {
+            export_cropped(&src, &out, crop, 0, config).expect("export a thin crop");
+            let frame = RgbFrame::decode(&ffmpeg, &ffprobe, &out, 0.5);
+            assert_eq!((frame.width, frame.height), size, "{codec:?} {crop:?}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn golden_transcode_crop_follows_a_resolution_change_mid_stream() {
+    if !ensure_media_runtime() {
+        return;
+    }
+    let (Some(ffmpeg), Some(ffprobe)) = (ffmpeg_cli(), ffprobe_cli()) else {
+        return;
+    };
+    let dir = temp_test_dir("transcode_crop_resize");
+    let mut joined = Vec::new();
+    for (size, offset) in [((640, 480), "1"), ((1280, 960), "2"), ((320, 240), "3")] {
+        let part = dir.join("part.ts");
+        let args = ["-f", "mpegts", "-output_ts_offset", offset];
+        quadrant_clip(&ffmpeg, &part, size, &args);
+        joined.extend(std::fs::read(&part).unwrap());
+    }
+    let src = dir.join("resizing.ts");
+    std::fs::write(&src, joined).unwrap();
+    let widths = ffprobe_numbers(&ffprobe, &src, "v:0", "frame", "width");
+    assert_eq!(
+        [widths[0], widths[45], widths[75]],
+        [640.0, 1280.0, 320.0],
+        "the source must change size twice"
+    );
+
+    let out = dir.join("out.mp4");
+    let crop = crop_rect(200, 60, 320, 240);
+    export_cropped(&src, &out, crop, 0, TranscodeConfig::default()).expect("export");
+    for at_sec in [0.5, 1.5, 2.5] {
+        let frame = RgbFrame::decode(&ffmpeg, &ffprobe, &out, at_sec);
+        assert_eq!((frame.width, frame.height), (320, 240));
+        frame.assert_quadrants(
+            (120, 180),
+            ["red", "lime", "blue", "yellow"],
+            &format!("at {at_sec}s"),
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn golden_transcode_refuses_a_crop_outside_the_turned_picture() {
+    if !ensure_media_runtime() {
+        return;
+    }
+    let Some(ffmpeg) = ffmpeg_cli() else {
+        return;
+    };
+    let dir = temp_test_dir("transcode_crop_range");
+    let src = dir.join("quadrants.mp4");
+    quadrant_clip(&ffmpeg, &src, (640, 480), &[]);
+    let out = dir.join("out.mp4");
+    let config = TranscodeConfig::default();
+    for (crop, rotation) in [
+        (crop_rect(322, 0, 320, 240), 0),
+        (crop_rect(0, 242, 320, 240), 0),
+        (crop_rect(u32::MAX, 0, 320, 240), 0),
+        (crop_rect(0, 0, 640, 480), 90),
+    ] {
+        match export_cropped(&src, &out, crop, rotation, config) {
+            Err(MediaError::Ffi { code, .. }) => {
+                assert_eq!(code, shear_media_sys::SHEAR_ERR_INVALID_ARG, "{crop:?}");
+            }
+            other => panic!("{crop:?} turned {rotation}: {other:?}"),
+        }
+        assert!(!out.exists(), "{crop:?} left a file behind");
+    }
+    export_cropped(&src, &out, crop_rect(0, 0, 480, 640), 90, config).expect("exactly fits");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6011,6 +6311,7 @@ fn regression_mpegts_bframes_remux_transcode_cold_seek_thumbs_and_zero_video_gua
             plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &out_ts_mp4,
@@ -6235,6 +6536,7 @@ fn regression_transcode_cfr_retains_final_frame_mp4_and_mkv() {
                     plan,
                     speed: ExportSpeed::Normal,
                     rotation_cw_deg: 0,
+                    crop: None,
                     strip_metadata: false,
                 },
                 &out,
@@ -6340,6 +6642,7 @@ fn regression_transcode_surfaces_mpeg4_fallback_on_32x32() {
             plan: tiny_plan,
             speed: ExportSpeed::Normal,
             rotation_cw_deg: 0,
+            crop: None,
             strip_metadata: false,
         },
         &tiny_out,
@@ -6431,6 +6734,7 @@ fn regression_transcode_surfaces_mpeg4_fallback_on_32x32() {
                 plan: std_plan,
                 speed: ExportSpeed::Normal,
                 rotation_cw_deg: 0,
+                crop: None,
                 strip_metadata: false,
             },
             &std_out,
