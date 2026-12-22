@@ -48,7 +48,7 @@ use shear_domain::{
     smallest_fitting_limit_mb, split_segment_output_path, step_preview_playback_from,
     suggest_merge_container, suggested_merge_output_path,
 };
-use shear_media::crop_overlay::{CropOverlay, CropOverlayStyle};
+use shear_media::crop_overlay::{CropGuide, CropOverlay, CropOverlayStyle, EditingLook};
 use shear_media::indexer::{
     CoverArt, CoverArtFormat, IndexEvent, IndexedMedia, IndexerActor, index_media_fast,
     index_media_full,
@@ -4588,6 +4588,8 @@ struct ShearApp {
     last_export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
     crop_grip: CropGrip,
+    crop_guide: CropGuide,
+    crop_hides_outside: bool,
     strip_metadata: bool,
     replace_existing: bool,
     merge_gen: JobGen,
@@ -4868,6 +4870,8 @@ impl ShearApp {
             planned_export_path: None,
             export_rotation_cw: 0,
             crop_grip: CropGrip::Away,
+            crop_guide: CropGuide::default(),
+            crop_hides_outside: false,
             strip_metadata: false,
             replace_existing: false,
             merge_gen: JobGen(0),
@@ -8435,11 +8439,13 @@ impl ShearApp {
         let overlay = self.shown_crop().map(|crop| CropOverlay {
             crop,
             style: if editable {
-                CropOverlayStyle::Editing {
+                CropOverlayStyle::Editing(EditingLook {
                     scale: f64::from(self.stage_scale),
                     dragging: self.crop_grip.dragged_crop().is_some(),
                     snapped: self.crop_grip.snapped(),
-                }
+                    guide: self.crop_guide,
+                    hides_outside: self.crop_hides_outside,
+                })
             } else {
                 CropOverlayStyle::Result
             },
@@ -11416,6 +11422,12 @@ impl ShearApp {
             (false, false, "m") => self.toggle_pin_at_playhead(),
             (false, false, "c") => self.toggle_crop(cx),
             (false, false, "x") => self.edit_crop(Crop::swapped),
+            (false, false, "h") if self.crop_is_editable() => {
+                self.crop_hides_outside = !self.crop_hides_outside;
+            }
+            (false, true, "o") if self.crop_is_editable() => {
+                self.crop_guide = self.crop_guide.next();
+            }
             (true, _, "left" | "right" | "up" | "down") if !alt => {
                 let step = if shift { 10.0 } else { 2.0 };
                 self.nudge_crop(match key {
@@ -19852,11 +19864,10 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Key("Space"), Sep("/"), Key("P")],
             ),
-            ("Jump −5s / +5s", false, &[Key("Alt"), Key("←/→")]),
             (
-                "Previous / next pin or cut",
+                "Jump 5 s / pin or cut",
                 false,
-                &[Key("Shift"), Key("←/→")],
+                &[Key("Alt"), Sep("/"), Key("Shift"), Key("←/→")],
             ),
             (
                 "Step frame",
@@ -19890,6 +19901,11 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 "Move crop (Shift for 10 px)",
                 false,
                 &[Key("Ctrl"), Key("Arrows")],
+            ),
+            (
+                "Hide outside crop / guide",
+                false,
+                &[Key("H"), Sep("/"), Key("Shift"), Key("O")],
             ),
             (
                 "Split / add clip / pin",
@@ -38344,11 +38360,10 @@ mod tests {
                     width,
                     height,
                 } = a.shown_crop().unwrap().rect();
-                let snapped = match a.sent_crop_overlay.unwrap().style {
-                    CropOverlayStyle::Editing { snapped, .. } => snapped,
-                    CropOverlayStyle::Result => unreachable!(),
+                let CropOverlayStyle::Editing(look) = a.sent_crop_overlay.unwrap().style else {
+                    unreachable!()
                 };
-                ((x, y, width, height), snapped)
+                ((x, y, width, height), look.snapped)
             })
         };
         let none = gpui::Modifiers::default();
@@ -38383,6 +38398,57 @@ mod tests {
         assert_eq!(shown(cx).1, (false, true));
         cx.simulate_mouse_up(up, MouseButton::Left, none);
         assert_eq!(shown(cx).1, (false, false), "no line after the drag");
+    }
+
+    #[gpui::test]
+    fn guides_and_hiding_the_outside_last_for_the_session(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [other] = empty_clips(dir.path(), ["other.mp4"]);
+        let (app, cx) = crop_editor(cx);
+        let look = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            app.read_with(cx, |a, _| match a.sent_crop_overlay?.style {
+                CropOverlayStyle::Editing(look) => Some((look.guide, look.hides_outside)),
+                CropOverlayStyle::Result => None,
+            })
+        };
+        cx.simulate_keystrokes("h shift-o");
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        let plain = Some((CropGuide::ThirdsWhileDragging, false));
+        assert_eq!(look(cx), plain, "no crop, nothing to hide or guide");
+        for guide in [
+            CropGuide::Thirds,
+            CropGuide::Grid,
+            CropGuide::Diagonal,
+            CropGuide::GoldenRatio,
+            CropGuide::ThirdsWhileDragging,
+            CropGuide::Thirds,
+        ] {
+            cx.simulate_keystrokes("shift-o");
+            assert_eq!(look(cx), Some((guide, false)));
+        }
+        cx.simulate_keystrokes("h");
+        let chosen = Some((CropGuide::Thirds, true));
+        assert_eq!(look(cx), chosen);
+        let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.625, 0.5));
+        drag_crop(cx, from, to);
+        assert_eq!(crop_size(&app, cx), Some((720, 720)));
+        assert_eq!(
+            app.read_with(cx, |a, _| a.shown_crop().unwrap().rect().x),
+            440,
+            "still editable"
+        );
+
+        cx.simulate_keystrokes("p");
+        assert_eq!(look(cx), None, "an export preview shows the result");
+        cx.simulate_keystrokes("h shift-o p");
+        assert_eq!(look(cx), chosen);
+
+        let (guide, hides) = app.update(cx, |a, _| {
+            assert!(a.open_media(other));
+            (a.crop_guide, a.crop_hides_outside)
+        });
+        assert_eq!(Some((guide, hides)), chosen, "the next file keeps them");
     }
 
     #[gpui::test]
@@ -38644,11 +38710,13 @@ mod tests {
         };
         let scale = app.read_with(cx, |a, _| f64::from(a.stage_scale));
         let editing = |dragging| {
-            Some(CropOverlayStyle::Editing {
+            Some(CropOverlayStyle::Editing(EditingLook {
                 scale,
                 dragging,
                 snapped: (false, false),
-            })
+                guide: CropGuide::ThirdsWhileDragging,
+                hides_outside: false,
+            }))
         };
         assert_eq!(style(cx), None);
         set_crop(&app, cx, Some(CropAspect::SQUARE));
