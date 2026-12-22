@@ -27,7 +27,6 @@ pub struct EditingLook {
     pub hides_outside: bool,
 }
 
-/// The lines inside the box that help with framing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CropGuide {
     #[default]
@@ -54,7 +53,9 @@ impl CropGuide {
 const INK: &str = r"\1c&HEDEBEB&";
 const SHADE: &str = r"\1c&H000000&\1a&H60&";
 const BLACK: &str = r"\1c&H000000&\1a&H00&";
-const GUIDE: &str = r"\1c&HEDEBEB&\1a&H90&";
+/// The dark edges of these two keep them visible on a bright picture.
+const LINE: &str = r"\1c&HEDEBEB&\bord1\3c&H000000&\3a&H80&";
+const GUIDE: &str = r"\1c&HEDEBEB&\1a&H90&\bord1\3c&H000000&\3a&HA0&";
 
 impl CropOverlay {
     /// The overlay as ASS events, one per line, in units of physical window pixels.
@@ -134,14 +135,14 @@ impl CropOverlay {
             snapped.1.then_some((pic_l, y, pic_r, y + hair)),
         ];
         let middles: Vec<_> = middles.into_iter().flatten().collect();
-        shape(&mut out, INK, &middles);
+        shape(&mut out, LINE, &middles);
 
         let thick = unit(3.0);
         let arm = unit(18.0).min((right - left) / 3).min((bottom - top) / 3);
         let (mid_x, mid_y) = ((left + right) / 2, (top + bottom) / 2);
         shape(
             &mut out,
-            INK,
+            LINE,
             &[
                 (left, top, right, top + hair),
                 (left, bottom - hair, right, bottom),
