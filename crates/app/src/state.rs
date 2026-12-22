@@ -503,6 +503,14 @@ impl EditSnapshot {
         }
     }
 
+    #[must_use]
+    pub fn with_crop(&self, edit: CropEdit) -> Self {
+        Self {
+            crop: Some(edit),
+            ..self.clone()
+        }
+    }
+
     /// Returns the index of the closest user-placed pin within `<= tol_frames`,
     /// breaking exact distance ties in favor of the lower index.
     #[must_use]

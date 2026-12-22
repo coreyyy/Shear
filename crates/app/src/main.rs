@@ -405,6 +405,9 @@ fn escape_action(
     })
 }
 
+/// Crop nudges closer together than this are one undo step.
+const NUDGE_RUN_GAP: Duration = Duration::from_secs(1);
+
 /// Mouse idle time after which the full screen player bar hides.
 const PLAYER_BAR_IDLE: Duration = Duration::from_secs(2);
 
@@ -645,6 +648,8 @@ const MENU_NEXT_MEDIA: u32 = 17;
 const MENU_ROTATE_CW: u32 = 18;
 const MENU_ALIGN_EXACT_CUT: u32 = 19;
 const MENU_TOGGLE_CROP: u32 = 20;
+const MENU_SWAP_CROP: u32 = 21;
+const MENU_RESET_CROP: u32 = 22;
 
 const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "ts", "m2ts", "webm", "avi", "m4v", "mp3", "flac", "wav", "m4a", "opus",
@@ -3352,6 +3357,13 @@ fn build_context_menu_items(
     }
 }
 
+/// The crop on the video, as far as the video menu is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropItems {
+    Off,
+    On { editable: bool },
+}
+
 /// What the video menu's full screen command does for the media on stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FullScreenItem {
@@ -3369,7 +3381,7 @@ fn build_video_context_menu_items(
     full_screen: FullScreenItem,
     can_snapshot: bool,
     can_rotate: bool,
-    is_cropped: bool,
+    crop: CropItems,
     in_merge: bool,
     adjacent: Option<(bool, bool)>,
 ) -> Vec<ContextMenuItem> {
@@ -3396,11 +3408,23 @@ fn build_video_context_menu_items(
         menu_cmd(MENU_ROTATE_CW, "Rotate 90° clockwise", None, can_rotate),
         menu_cmd(
             MENU_TOGGLE_CROP,
-            if is_cropped { "Turn off crop" } else { "Crop" },
+            match crop {
+                CropItems::Off => "Crop",
+                CropItems::On { .. } => "Turn off crop",
+            },
             Some("C"),
             can_rotate,
         ),
     ];
+    if let CropItems::On { editable } = crop {
+        items.push(menu_cmd(
+            MENU_SWAP_CROP,
+            "Swap crop width and height",
+            Some("X"),
+            editable,
+        ));
+        items.push(menu_cmd(MENU_RESET_CROP, "Reset crop", None, editable));
+    }
     if let Some((has_prev, has_next)) = adjacent {
         let (prev_label, next_label) = if in_merge {
             ("Previous clip", "Next clip")
@@ -7801,7 +7825,13 @@ impl ShearApp {
             },
             can_snapshot,
             can_rotate,
-            self.shown_crop().is_some(),
+            if self.shown_crop().is_some() {
+                CropItems::On {
+                    editable: self.crop_is_editable(),
+                }
+            } else {
+                CropItems::Off
+            },
             self.merge_queue.is_some(),
             adjacent,
         )
@@ -7848,6 +7878,8 @@ impl ShearApp {
                 self.set_export_rotation(next);
             }
             MENU_TOGGLE_CROP => self.toggle_crop(cx),
+            MENU_SWAP_CROP => self.edit_crop(Crop::swapped),
+            MENU_RESET_CROP => self.edit_crop(Crop::reset),
             MENU_PREV_MEDIA => self.open_adjacent(-1, cx),
             MENU_NEXT_MEDIA => self.open_adjacent(1, cx),
             MENU_RESET_TRIM => self.reset_trim_to_full(),
@@ -8298,23 +8330,46 @@ impl ShearApp {
     /// of a replaced original stays.
     fn push_crop(&mut self, edit: CropEdit) {
         if let Some(stack) = &mut self.undo_stack {
-            let next = EditSnapshot {
-                crop: Some(edit),
-                ..stack.current().clone()
-            };
-            stack.push(next);
+            stack.push(stack.current().with_crop(edit));
         }
     }
 
-    fn change_crop(&mut self, crop: Crop) {
+    /// The edit that puts `crop` on the picture as it is turned now.
+    fn crop_edit_for(&self, crop: Crop) -> CropEdit {
         let rotation_cw = self.export_rotation_cw;
-        let unchanged = self
-            .saved_crop()
-            .filter(|edit| edit.at(rotation_cw) == crop);
-        self.push_crop(unchanged.map_or_else(
-            || CropEdit::new(crop, rotation_cw),
-            |edit| edit.turned_on(true),
-        ));
+        self.saved_crop()
+            .filter(|edit| edit.at(rotation_cw) == crop)
+            .map_or_else(
+                || CropEdit::new(crop, rotation_cw),
+                |edit| edit.turned_on(true),
+            )
+    }
+
+    fn change_crop(&mut self, crop: Crop) {
+        self.push_crop(self.crop_edit_for(crop));
+    }
+
+    /// The crop that keys and menu items may change now.
+    fn editable_crop(&self) -> Option<Crop> {
+        self.shown_crop()
+            .filter(|_| self.crop_is_editable() && !self.has_active_pointer_drag())
+    }
+
+    fn edit_crop(&mut self, edit: fn(Crop) -> Crop) {
+        if let Some(crop) = self.editable_crop() {
+            self.change_crop(edit(crop));
+        }
+    }
+
+    fn nudge_crop(&mut self, by: (f64, f64)) {
+        let Some(crop) = self.editable_crop() else {
+            return;
+        };
+        let edit = self.crop_edit_for(crop.moved(by));
+        if let Some(stack) = &mut self.undo_stack {
+            let next = stack.current().with_crop(edit);
+            stack.push_run(next, Instant::now(), NUDGE_RUN_GAP);
+        }
     }
 
     fn set_crop_aspect(&mut self, aspect: Option<CropAspect>) {
@@ -11355,6 +11410,16 @@ impl ShearApp {
             (false, false, "s") => self.split_at_playhead(),
             (false, false, "m") => self.toggle_pin_at_playhead(),
             (false, false, "c") => self.toggle_crop(cx),
+            (false, false, "x") => self.edit_crop(Crop::swapped),
+            (true, _, "left" | "right" | "up" | "down") if !alt => {
+                let step = if shift { 10.0 } else { 2.0 };
+                self.nudge_crop(match key {
+                    "left" => (-step, 0.0),
+                    "right" => (step, 0.0),
+                    "up" => (0.0, -step),
+                    _ => (0.0, step),
+                });
+            }
             (false, false, "\\") => self.toggle_audition_loop(),
             (false, false, "1") => {
                 self.set_inspector_open(true);
@@ -19811,9 +19876,21 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Key("I"), Sep("/"), Key("O"), Sep("/"), Gesture("Drag")],
             ),
-            ("Toggle pin", true, &[Key("M")]),
-            ("Crop video", false, &[Key("C")]),
-            ("Split / add clip", false, &[Key("S"), Sep("/"), Key("A")]),
+            (
+                "Crop video / swap sides",
+                false,
+                &[Key("C"), Sep("/"), Key("X")],
+            ),
+            (
+                "Move crop (Shift for 10 px)",
+                false,
+                &[Key("Ctrl"), Key("Arrows")],
+            ),
+            (
+                "Split / add clip / pin",
+                true,
+                &[Key("S"), Sep("/"), Key("A"), Sep("/"), Key("M")],
+            ),
             ("Context menu", false, &[Gesture("Right-click")]),
             ("Bypass snapping", false, &[Gesture("Hold"), Key("Alt")]),
             (
@@ -22793,7 +22870,7 @@ mod tests {
             FullScreenItem::Enter,
             true,
             true,
-            false,
+            CropItems::Off,
             false,
             None,
         );
@@ -22873,7 +22950,7 @@ mod tests {
             FullScreenItem::Exit,
             false,
             false,
-            true,
+            CropItems::On { editable: false },
             false,
             Some((false, true)),
         );
@@ -22968,7 +23045,7 @@ mod tests {
             FullScreenItem::Unavailable,
             false,
             false,
-            false,
+            CropItems::Off,
             false,
             None,
         );
@@ -37991,15 +38068,15 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// What Undo and Redo step through: the first segment and the crop.
+    /// What Undo and Redo step through: the first segment, the pins and the crop.
     fn history_state(
         app: &gpui::Entity<ShearApp>,
         cx: &gpui::VisualTestContext,
-    ) -> (usize, usize, Option<String>) {
+    ) -> (SegmentSpec, usize, Option<(CropAspect, CropRect)>) {
         app.read_with(cx, |a, _| {
             let snap = a.effective_snapshot().unwrap();
-            let seg = &snap.segments[0];
-            (seg.start.0, seg.end.0, a.shown_crop().map(format_crop))
+            let crop = a.shown_crop().map(|crop| (crop.aspect(), crop.rect()));
+            (snap.segments[0].clone(), snap.pins.len(), crop)
         })
     }
 
@@ -38007,20 +38084,32 @@ mod tests {
     fn crop_steps_undo_and_redo_in_order_among_trim_edits(cx: &mut gpui::TestAppContext) {
         let (app, cx) = crop_editor(cx);
         let mut states = vec![history_state(&app, cx)];
-        for step in 0..7 {
+        for step in [
+            "Free",
+            "i",
+            "4:5",
+            "drag",
+            "o",
+            "c",
+            "c",
+            "x",
+            "ctrl-right",
+            "reset",
+            "m",
+        ] {
             match step {
-                0 => set_crop(&app, cx, Some(CropAspect::Free)),
-                1 | 4 => cx.simulate_keystrokes(if step == 1 { "i" } else { "o" }),
-                2 => set_crop(&app, cx, Some(CropAspect::SQUARE)),
-                3 => {
-                    let (from, to) = (on_picture(cx, 0.78, 0.99), on_picture(cx, 0.6, 0.7));
+                "Free" => set_crop(&app, cx, Some(CropAspect::Free)),
+                "4:5" => set_crop(&app, cx, Some(CropAspect::PORTRAIT)),
+                "drag" => {
+                    let (from, to) = (on_picture(cx, 0.72, 0.99), on_picture(cx, 0.6, 0.7));
                     drag_crop(cx, from, to);
                 }
-                _ => cx.simulate_keystrokes("c"),
+                "reset" => app.update(cx, |a, _| a.edit_crop(Crop::reset)),
+                key => cx.simulate_keystrokes(key),
             }
             cx.run_until_parked();
             let state = history_state(&app, cx);
-            assert_ne!(Some(&state), states.last(), "step {step} changes something");
+            assert_ne!(Some(&state), states.last(), "{step} changes something");
             states.push(state);
         }
         assert_eq!(states[4].2, states[5].2, "a trim leaves the crop alone");
@@ -38130,6 +38219,103 @@ mod tests {
         }
         cx.simulate_keystrokes("ctrl-z");
         assert_eq!(shown(cx).rect().height, 720, "no turn was a step");
+    }
+
+    #[gpui::test]
+    fn a_run_of_nudges_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        let (from, to) = (on_picture(cx, 0.78, 0.99), on_picture(cx, 0.6, 0.7));
+        drag_crop(cx, from, to);
+        let at = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                let rect = a.shown_crop().unwrap().rect();
+                (rect.x, rect.y)
+            })
+        };
+        let (x, y) = at(cx);
+        assert_eq!(y, 0);
+        let nav = app.read_with(cx, |a, _| (a.playhead_sec, a.volume));
+        for (keys, moved) in [
+            ("ctrl-right", (x + 2, y)),
+            ("ctrl-shift-right", (x + 12, y)),
+            ("ctrl-shift-down", (x + 12, y + 10)),
+            ("ctrl-up", (x + 12, y + 8)),
+            ("ctrl-left", (x + 10, y + 8)),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(at(cx), moved, "{keys}");
+        }
+        assert_eq!(app.read_with(cx, |a, _| (a.playhead_sec, a.volume)), nav);
+        cx.simulate_keystrokes("m ctrl-down");
+        assert_eq!(at(cx), (x + 10, y + 10));
+
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(at(cx), (x + 10, y + 8), "the pin ended the run");
+        cx.simulate_keystrokes("ctrl-z ctrl-z");
+        assert_eq!(at(cx), (x, y), "the whole run at once");
+        cx.simulate_keystrokes("ctrl-y ctrl-right");
+        assert_eq!(at(cx), (x + 12, y + 8));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(at(cx), (x + 10, y + 8), "redo ended the run");
+
+        cx.simulate_keystrokes("c ctrl-right c");
+        assert_eq!(at(cx), (x + 10, y + 8), "no nudging a crop that is off");
+        let held = on_picture(cx, 0.4, 0.3);
+        cx.simulate_mouse_down(held, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("ctrl-right x");
+        assert_eq!(at(cx), (x + 10, y + 8), "nor one that is held");
+    }
+
+    #[gpui::test]
+    fn swap_and_reset_are_steps_from_the_key_and_the_menu(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let value = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| a.shown_crop().map(format_crop))
+        };
+        let offered = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                a.video_context_menu_items(false)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        ContextMenuItem::Command { id, enabled, .. }
+                            if id == MENU_SWAP_CROP || id == MENU_RESET_CROP =>
+                        {
+                            Some(enabled)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let pick = |cx: &mut gpui::VisualTestContext, command| {
+            app.update_in(cx, |a, window, cx| {
+                a.apply_video_context_menu_action(command, window, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        assert!(offered(cx).is_empty(), "nothing to swap or reset yet");
+        set_crop(&app, cx, Some(CropAspect::PORTRAIT));
+        assert_eq!(offered(cx), [true, true]);
+        assert_eq!(value(cx).as_deref(), Some("4:5 · 576 × 720"));
+        cx.simulate_keystrokes("x");
+        assert_eq!(value(cx).as_deref(), Some("5:4 · 720 × 576"));
+        pick(cx, MENU_SWAP_CROP);
+        assert_eq!(value(cx).as_deref(), Some("4:5 · 576 × 720"));
+        pick(cx, MENU_RESET_CROP);
+        assert_eq!(value(cx).as_deref(), Some("1280 × 720"));
+        for before in ["4:5 · 576 × 720", "5:4 · 720 × 576", "4:5 · 576 × 720"] {
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(value(cx).as_deref(), Some(before));
+        }
+
+        cx.simulate_keystrokes("p");
+        cx.run_until_parked();
+        assert_eq!(offered(cx), [false, false], "an export preview");
+        cx.simulate_keystrokes("x");
+        pick(cx, MENU_RESET_CROP);
+        assert_eq!(value(cx).as_deref(), Some("4:5 · 576 × 720"));
     }
 
     #[gpui::test]

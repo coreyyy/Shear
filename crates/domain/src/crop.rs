@@ -23,6 +23,13 @@ impl CropRatio {
         })
     }
 
+    const fn swapped(self) -> Self {
+        Self {
+            width: self.height,
+            height: self.width,
+        }
+    }
+
     #[must_use]
     pub fn label(self) -> String {
         let Self { width, height } = self;
@@ -88,6 +95,14 @@ impl CropAspect {
 
     const fn of(width: u32, height: u32) -> Self {
         Self::Ratio(CropRatio { width, height })
+    }
+
+    #[must_use]
+    pub const fn swapped(self) -> Self {
+        match self {
+            Self::Free => Self::Free,
+            Self::Ratio(ratio) => Self::Ratio(ratio.swapped()),
+        }
     }
 
     #[must_use]
@@ -214,6 +229,60 @@ impl Crop {
         }
     }
 
+    /// The whole picture with no set shape.
+    #[must_use]
+    pub fn reset(self) -> Self {
+        Self::new(self.frame, CropAspect::Free).unwrap_or(self)
+    }
+
+    /// Swaps width and height about the box's middle. A box that no longer fits becomes the
+    /// largest one of its new shape.
+    #[must_use]
+    pub fn swapped(self) -> Self {
+        let limit = even_size(self.frame);
+        let at = self.rect;
+        let aspect = self.aspect.swapped();
+        let (width, height) = if at.height <= limit.0 && at.width <= limit.1 {
+            (at.height, at.width)
+        } else if let Some(ratio) = aspect.ratio() {
+            fit(ratio, f64::INFINITY, limit)
+        } else {
+            let ratio = f64::from(at.height) / f64::from(at.width);
+            let (width, height) = fit(ratio, f64::INFINITY, limit);
+            (
+                width.max(MIN_ENCODED_SIDE.min(limit.0)),
+                height.max(MIN_ENCODED_SIDE.min(limit.1)),
+            )
+        };
+        let rect = CropRect {
+            x: centred(at.x, at.width, width, limit.0),
+            y: centred(at.y, at.height, height, limit.1),
+            width,
+            height,
+        };
+        Self {
+            rect,
+            aspect,
+            ..self
+        }
+    }
+
+    /// Moves the box by pixels of the picture, as far as the picture lets it.
+    #[must_use]
+    pub fn moved(self, (dx, dy): (f64, f64)) -> Self {
+        let limit = even_size(self.frame);
+        let slide = |start: u32, len: u32, d: f64, limit: u32| {
+            even(f64::from(start) + d).clamp(0.0, f64::from(limit - len)) as u32
+        };
+        let at = self.rect;
+        let rect = CropRect {
+            x: slide(at.x, at.width, dx, limit.0),
+            y: slide(at.y, at.height, dy, limit.1),
+            ..at
+        };
+        Self { rect, ..self }
+    }
+
     #[must_use]
     pub fn turned_cw(self, quarter_turns: u32) -> Self {
         let turned = (0..quarter_turns % 4).fold(self, |crop, _| {
@@ -299,17 +368,7 @@ impl Crop {
         let dx = delta.0 * f64::from(self.frame.0) / area.width;
         let dy = delta.1 * f64::from(self.frame.1) / area.height;
         let (horizontal, vertical) = match handle {
-            CropHandle::Move => {
-                let slide = |start: u32, len: u32, d: f64, limit: u32| {
-                    even(f64::from(start) + d).clamp(0.0, f64::from(limit - len)) as u32
-                };
-                let rect = CropRect {
-                    x: slide(at.x, at.width, dx, limit.0),
-                    y: slide(at.y, at.height, dy, limit.1),
-                    ..at
-                };
-                return Self { rect, ..self };
-            }
+            CropHandle::Move => return self.moved((dx, dy)),
             CropHandle::Horizontal(h) => (Some(h), None),
             CropHandle::Vertical(v) => (None, Some(v)),
             CropHandle::Corner(h, v) => (Some(h), Some(v)),
@@ -386,8 +445,8 @@ fn fit(ratio: f64, width: f64, room: (u32, u32)) -> (u32, u32) {
 }
 
 fn centred(start: u32, len: u32, new_len: u32, limit: u32) -> u32 {
-    let middle = f64::from(start) + f64::from(len) / 2.0;
-    even(middle - f64::from(new_len) / 2.0).clamp(0.0, f64::from(limit - new_len)) as u32
+    let shift = even((f64::from(len) - f64::from(new_len)) / 2.0);
+    (f64::from(start) + shift).clamp(0.0, f64::from(limit - new_len)) as u32
 }
 
 #[cfg(test)]
@@ -548,6 +607,45 @@ mod tests {
     }
 
     #[test]
+    fn swapping_turns_the_box_about_its_middle_and_back() {
+        let swapped = free_box().swapped();
+        assert_eq!(swapped.rect(), rect(500, 100, 600, 800));
+        assert_eq!(swapped.aspect(), CropAspect::Free);
+        assert_eq!(swapped.swapped(), free_box());
+
+        let uneven = free_box().dragged(CropHandle::Horizontal(Edge::Far), (1.0, 0.0), AREA);
+        assert_eq!(uneven.rect(), rect(400, 200, 802, 600));
+        assert_eq!(uneven.swapped().swapped(), uneven, "no drift");
+
+        let portrait = crop(CropAspect::PORTRAIT).swapped();
+        assert_eq!(portrait.aspect().label(), "5:4");
+        assert_eq!(portrait.rect(), rect(420, 108, 1080, 864));
+        assert_eq!(
+            crop(CropAspect::WIDE).swapped(),
+            crop(CropAspect::TALL),
+            "shrunk to fit"
+        );
+        assert_eq!(
+            crop(CropAspect::Free).swapped().rect(),
+            rect(656, 0, 608, 1080)
+        );
+        let strip =
+            crop(CropAspect::Free).dragged(CropHandle::Vertical(Edge::Far), (0.0, -9e4), AREA);
+        assert_eq!(strip.rect(), rect(0, 0, 1920, 160));
+        assert_eq!(
+            strip.swapped().rect(),
+            rect(880, 0, 160, 1080),
+            "no thinner than the smallest side"
+        );
+    }
+
+    #[test]
+    fn resetting_gives_the_whole_picture_and_no_shape() {
+        let reset = crop(CropAspect::TALL).moved((40.0, 0.0)).reset();
+        assert_eq!(reset, crop(CropAspect::Free));
+    }
+
+    #[test]
     fn turning_carries_the_box_with_the_picture() {
         let turned = free_box().turned_cw(1);
         assert_eq!(turned.rect(), rect(280, 400, 600, 800));
@@ -687,7 +785,7 @@ mod tests {
         for frame in [(1920, 1080), (1080, 1920), (3840, 2160), (853, 481)] {
             for aspect in CropAspect::PRESETS {
                 let start = Crop::new(frame, aspect).unwrap();
-                let mut boxes = vec![start];
+                let mut boxes = vec![(start, aspect), (start.swapped(), aspect.swapped())];
                 for handle in ALL_HANDLES {
                     for dx in pulls {
                         for dy in pulls {
@@ -697,13 +795,18 @@ mod tests {
                                 actual_size(frame),
                             );
                             let dragged = inset.dragged(handle, (dx, dy), actual_size(frame));
-                            boxes.push(dragged);
-                            boxes.push(dragged.turned_cw(1));
-                            boxes.push(dragged.turned_cw(3));
+                            boxes.extend([
+                                (dragged, aspect),
+                                (dragged.turned_cw(1), aspect),
+                                (dragged.turned_cw(3), aspect),
+                                (dragged.moved((dx, dy)), aspect),
+                                (dragged.swapped(), aspect.swapped()),
+                                (dragged.reset(), CropAspect::Free),
+                            ]);
                         }
                     }
                 }
-                for made in boxes {
+                for (made, aspect) in boxes {
                     let CropRect {
                         x,
                         y,
