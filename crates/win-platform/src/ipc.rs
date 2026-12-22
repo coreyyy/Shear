@@ -258,4 +258,33 @@ mod tests {
             .expect("server should receive sent paths");
         assert_eq!(received, expected);
     }
+
+    #[test]
+    fn a_server_stops_while_another_listens_on_the_same_pipe() {
+        for newest_first in [true, false] {
+            let pipe = format!(
+                r"\\.\pipe\Shear.TestIpcStop.{}.{newest_first}",
+                std::process::id()
+            );
+            let mut servers = Vec::new();
+            for _ in 0..2 {
+                servers.push(IpcServer::start(pipe.clone(), |_| {}));
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if newest_first {
+                servers.reverse();
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for server in servers {
+                    drop(server);
+                    let _ = tx.send(());
+                }
+            });
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("the server should stop");
+            }
+        }
+    }
 }
