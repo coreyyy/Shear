@@ -13,7 +13,9 @@ mod win_impl {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HWND};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE, HWND,
+    };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
         ReadFile, WriteFile,
@@ -27,11 +29,66 @@ mod win_impl {
     };
     use windows::core::PCWSTR;
 
-    fn wide(s: &str) -> Vec<u16> {
+    pub(super) fn wide(s: &str) -> Vec<u16> {
         OsStr::new(s)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    pub(super) fn create_pipe(wname: &[u16]) -> HANDLE {
+        // SAFETY: Creates a local inbound byte-stream named pipe owned by the caller. `wname` is
+        // NUL-terminated and outlives the call.
+        unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wname.as_ptr()),
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                16,
+                0,
+                65536,
+                0,
+                None,
+            )
+        }
+    }
+
+    /// Blocks until a client connects or shutdown sends a wake ping.
+    pub(super) fn wait_for_client(pipe: HANDLE) -> bool {
+        // SAFETY: `pipe` is a server pipe the caller owns.
+        match unsafe { ConnectNamedPipe(pipe, None) } {
+            Ok(()) => true,
+            Err(e) => (e.code().0 & 0xFFFF) as u32 == ERROR_PIPE_CONNECTED.0,
+        }
+    }
+
+    pub(super) fn read_paths(pipe: HANDLE) -> Vec<PathBuf> {
+        let mut payload = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let mut read = 0u32;
+            // SAFETY: Reads bytes into `buf` from the connected pipe.
+            let ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None).is_ok() };
+            if !ok || read == 0 {
+                break;
+            }
+            payload.extend_from_slice(&buf[..read as usize]);
+        }
+        String::from_utf8(payload)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    pub(super) fn close_pipe(pipe: HANDLE) {
+        // SAFETY: Disconnects and closes a pipe instance the caller owns and stops using.
+        unsafe {
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+        }
     }
 
     /// Background named-pipe listener receiving newline-delimited UTF-8 file paths from
@@ -57,64 +114,19 @@ mod win_impl {
                 .spawn(move || {
                     let wname = wide(&pipe_bg);
                     while !stop_bg.load(Ordering::Relaxed) {
-                        // SAFETY: Creates a local inbound byte-stream named pipe owned by this server.
-                        let pipe = unsafe {
-                            CreateNamedPipeW(
-                                PCWSTR(wname.as_ptr()),
-                                PIPE_ACCESS_INBOUND,
-                                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                16,
-                                0,
-                                65536,
-                                0,
-                                None,
-                            )
-                        };
+                        let pipe = create_pipe(&wname);
                         if pipe.is_invalid() {
                             thread::sleep(Duration::from_millis(50));
                             continue;
                         }
 
-                        // SAFETY: Blocks until a client connects or shutdown sends a wake ping.
-                        let connected = unsafe {
-                            match ConnectNamedPipe(pipe, None) {
-                                Ok(()) => true,
-                                Err(e) => (e.code().0 & 0xFFFF) as u32 == ERROR_PIPE_CONNECTED.0,
-                            }
-                        };
-
-                        if connected && !stop_bg.load(Ordering::Relaxed) {
-                            let mut payload = Vec::new();
-                            let mut buf = [0u8; 4096];
-                            loop {
-                                let mut read = 0u32;
-                                // SAFETY: Reads bytes into `buf` from the connected pipe.
-                                let ok = unsafe {
-                                    ReadFile(pipe, Some(&mut buf), Some(&mut read), None).is_ok()
-                                };
-                                if !ok || read == 0 {
-                                    break;
-                                }
-                                payload.extend_from_slice(&buf[..read as usize]);
-                            }
-                            if let Ok(text) = String::from_utf8(payload) {
-                                let paths: Vec<PathBuf> = text
-                                    .lines()
-                                    .map(str::trim)
-                                    .filter(|l| !l.is_empty())
-                                    .map(PathBuf::from)
-                                    .collect();
-                                if !paths.is_empty() {
-                                    on_paths(paths);
-                                }
+                        if wait_for_client(pipe) && !stop_bg.load(Ordering::Relaxed) {
+                            let paths = read_paths(pipe);
+                            if !paths.is_empty() {
+                                on_paths(paths);
                             }
                         }
-
-                        // SAFETY: Disconnects and closes this pipe instance before looping.
-                        unsafe {
-                            let _ = DisconnectNamedPipe(pipe);
-                            let _ = CloseHandle(pipe);
-                        }
+                        close_pipe(pipe);
                     }
                 })
                 .ok();
@@ -229,6 +241,21 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn paths_arrive_when_the_sender_leaves_before_the_listener_waits() {
+        use win_impl::{close_pipe, create_pipe, read_paths, wait_for_client, wide};
+
+        let name = format!(r"\\.\pipe\Shear.TestIpcEarly.{}", std::process::id());
+        let sent = vec![PathBuf::from(r"C:\clips\first.mp4")];
+        let pipe = create_pipe(&wide(&name));
+        assert!(try_send_to_running_instance(&name, &sent));
+
+        assert!(wait_for_client(pipe), "the sender did connect");
+        assert_eq!(read_paths(pipe), sent);
+        close_pipe(pipe);
+    }
 
     #[test]
     fn named_pipe_delivers_multiple_paths_to_running_server() {
