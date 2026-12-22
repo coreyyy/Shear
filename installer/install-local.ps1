@@ -10,7 +10,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $AppName = "Shear"
-$AppVersion = "0.1.2"
+$AppVersion = "0.1.3"
 $AppPublisher = "Shear Contributors"
 $ManifestFileName = ".shear-manifest.json"
 $SupportedExtensions = @(
