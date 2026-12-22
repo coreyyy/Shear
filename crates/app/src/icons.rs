@@ -50,6 +50,7 @@ pub enum Glyph {
     Gauge,
     FullScreen,
     ExitFullScreen,
+    Settings,
 }
 
 impl Glyph {
@@ -102,6 +103,7 @@ impl Glyph {
             Self::Gauge => include_bytes!("../assets/icons/gauge.svg"),
             Self::FullScreen => include_bytes!("../assets/icons/maximize-2.svg"),
             Self::ExitFullScreen => include_bytes!("../assets/icons/minimize-2.svg"),
+            Self::Settings => include_bytes!("../assets/icons/settings.svg"),
         }
     }
 }
@@ -147,6 +149,7 @@ mod tests {
             Glyph::Minus,
             Glyph::FullScreen,
             Glyph::ExitFullScreen,
+            Glyph::Settings,
         ];
 
         let mut seen: Vec<&[u8]> = Vec::with_capacity(glyphs.len());

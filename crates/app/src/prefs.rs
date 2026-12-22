@@ -10,6 +10,133 @@ pub const MAX_WINDOW_WIDTH: f32 = 3840.0;
 pub const MIN_WINDOW_HEIGHT: f32 = 640.0;
 pub const MAX_WINDOW_HEIGHT: f32 = 2160.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What every version without a theme setting looked like.
+const THEME_BEFORE_THE_SETTING: ThemeChoice = ThemeChoice::Dark;
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.name() == name)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JumpStep {
+    One,
+    #[default]
+    Five,
+    Ten,
+}
+
+impl JumpStep {
+    pub const ALL: [Self; 3] = [Self::One, Self::Five, Self::Ten];
+
+    #[must_use]
+    pub const fn seconds(self) -> f64 {
+        match self {
+            Self::One => 1.0,
+            Self::Five => 5.0,
+            Self::Ten => 10.0,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::One => "1 s",
+            Self::Five => "5 s",
+            Self::Ten => "10 s",
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::One => "1",
+            Self::Five => "5",
+            Self::Ten => "10",
+        }
+    }
+
+    fn from_name(name: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|step| step.name() == name)
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ExportFolder {
+    #[default]
+    LastUsed,
+    NextToSource,
+    Fixed(PathBuf),
+}
+
+impl ExportFolder {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::LastUsed => "last_used",
+            Self::NextToSource => "next_to_source",
+            Self::Fixed(_) => "fixed",
+        }
+    }
+
+    fn from_name(name: &str, path: String) -> Self {
+        match name {
+            "next_to_source" => Self::NextToSource,
+            "fixed" if !path.is_empty() => Self::Fixed(path.into()),
+            _ => Self::LastUsed,
+        }
+    }
+
+    #[must_use]
+    pub fn resolve(&self, last_used: Option<&Path>) -> Option<PathBuf> {
+        match self {
+            Self::LastUsed => last_used.map(Path::to_path_buf),
+            Self::NextToSource => None,
+            Self::Fixed(dir) => dir.is_dir().then(|| dir.clone()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    pub export_folder: ExportFolder,
+    pub strip_metadata: bool,
+    pub jump_step: JumpStep,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct UserPrefs {
     pub volume: f64,
@@ -19,6 +146,7 @@ pub struct UserPrefs {
     pub inspector_open: bool,
     pub snap_to_keyframes: bool,
     pub last_export_dir: Option<PathBuf>,
+    pub settings: Settings,
 }
 
 impl Default for UserPrefs {
@@ -31,6 +159,7 @@ impl Default for UserPrefs {
             inspector_open: true,
             snap_to_keyframes: false,
             last_export_dir: None,
+            settings: Settings::default(),
         }
     }
 }
@@ -64,21 +193,47 @@ impl UserPrefs {
             last_export_dir: self
                 .last_export_dir
                 .filter(|dir| !dir.as_os_str().is_empty()),
+            settings: self.settings,
         }
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0} theme={} \
+             export_folder={} strip_metadata={} jump_step={}",
+            self.volume,
+            self.muted,
+            self.inspector_open,
+            self.window_width,
+            self.window_height,
+            self.settings.theme.name(),
+            self.settings.export_folder.name(),
+            self.settings.strip_metadata,
+            self.settings.jump_step.name()
+        )
     }
 
     #[must_use]
     pub fn to_json(&self) -> String {
         let p = self.clone().clamped();
         let mut out = format!(
-            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {}",
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {},\n  \"theme\": \"{}\",\n  \"strip_metadata\": {},\n  \"jump_step\": \"{}\",\n  \"export_folder\": \"{}\"",
             p.volume,
             p.muted,
             p.window_width,
             p.window_height,
             p.inspector_open,
-            p.snap_to_keyframes
+            p.snap_to_keyframes,
+            p.settings.theme.name(),
+            p.settings.strip_metadata,
+            p.settings.jump_step.name(),
+            p.settings.export_folder.name()
         );
+        if let ExportFolder::Fixed(dir) = &p.settings.export_folder {
+            out.push_str(",\n  \"export_folder_path\": ");
+            push_json_escaped_string(&mut out, &dir.to_string_lossy());
+        }
         if let Some(dir) = &p.last_export_dir {
             out.push_str(",\n  \"last_export_dir\": ");
             push_json_escaped_string(&mut out, &dir.to_string_lossy());
@@ -94,6 +249,7 @@ impl UserPrefs {
         parser.skip_ws();
 
         let mut prefs = Self::default();
+        prefs.settings.theme = THEME_BEFORE_THE_SETTING;
         if parser.peek() == Some(b'}') {
             parser.pos += 1;
             parser.skip_ws();
@@ -103,6 +259,8 @@ impl UserPrefs {
             return Ok(prefs.clamped());
         }
 
+        let mut export_folder = String::new();
+        let mut export_folder_path = String::new();
         loop {
             parser.skip_ws();
             let key = parser.parse_string()?;
@@ -118,6 +276,15 @@ impl UserPrefs {
                 "inspector_open" => prefs.inspector_open = parser.parse_bool()?,
                 "snap_to_keyframes" => prefs.snap_to_keyframes = parser.parse_bool()?,
                 "last_export_dir" => prefs.last_export_dir = Some(parser.parse_string()?.into()),
+                "strip_metadata" => prefs.settings.strip_metadata = parser.parse_bool()?,
+                "theme" => {
+                    prefs.settings.theme = ThemeChoice::from_name(&parser.parse_name_or_skip()?);
+                }
+                "jump_step" => {
+                    prefs.settings.jump_step = JumpStep::from_name(&parser.parse_name_or_skip()?);
+                }
+                "export_folder" => export_folder = parser.parse_name_or_skip()?,
+                "export_folder_path" => export_folder_path = parser.parse_string()?,
                 _ => parser.skip_value(0)?,
             }
 
@@ -138,6 +305,7 @@ impl UserPrefs {
         if !parser.is_eof() {
             return Err("trailing characters after JSON object");
         }
+        prefs.settings.export_folder = ExportFolder::from_name(&export_folder, export_folder_path);
         Ok(prefs.clamped())
     }
 
@@ -309,6 +477,14 @@ impl<'a> JsonParser<'a> {
         Err("unterminated JSON string")
     }
 
+    fn parse_name_or_skip(&mut self) -> Result<String, &'static str> {
+        if self.peek() == Some(b'"') {
+            return self.parse_string();
+        }
+        self.skip_value(0)?;
+        Ok(String::new())
+    }
+
     fn parse_bool(&mut self) -> Result<bool, &'static str> {
         if self.src[self.pos..].starts_with(b"true") {
             self.pos += 4;
@@ -455,6 +631,12 @@ mod tests {
             inspector_open: false,
             snap_to_keyframes: true,
             last_export_dir: None,
+            settings: Settings {
+                theme: ThemeChoice::Light,
+                export_folder: ExportFolder::NextToSource,
+                strip_metadata: true,
+                jump_step: JumpStep::Ten,
+            },
         };
         let encoded = custom.to_json();
         let decoded = UserPrefs::from_json(&encoded).expect("valid prefs JSON");
@@ -462,6 +644,10 @@ mod tests {
 
         let with_dir = UserPrefs {
             last_export_dir: Some(PathBuf::from(r#"D:\Renders\"quoted"\clips"#)),
+            settings: Settings {
+                export_folder: ExportFolder::Fixed(r"E:\Exports\été 2026".into()),
+                ..custom.settings.clone()
+            },
             ..custom
         };
         assert_eq!(UserPrefs::from_json(&with_dir.to_json()).unwrap(), with_dir);
@@ -499,6 +685,7 @@ mod tests {
             inspector_open: false,
             snap_to_keyframes: true,
             last_export_dir: None,
+            settings: Settings::default(),
         }
         .clamped();
         assert_eq!(non_finite.volume, DEFAULT_VOLUME);
@@ -528,9 +715,31 @@ mod tests {
                 inspector_open: false,
                 snap_to_keyframes: false,
                 last_export_dir: None,
+                settings: Settings {
+                    theme: ThemeChoice::Dark,
+                    ..Settings::default()
+                },
             }
         );
-        assert_eq!(UserPrefs::from_json("{}").unwrap(), UserPrefs::default());
+    }
+
+    #[test]
+    fn a_new_install_follows_windows_and_an_older_file_stays_dark() {
+        let new_install = UserPrefs::load_from_path(Path::new("no-such-prefs.json"));
+        assert_eq!(new_install.settings.theme, ThemeChoice::System);
+        for older in ["{}", r#"{"volume": 0.35, "muted": true}"#] {
+            let prefs = UserPrefs::from_json(older).unwrap();
+            assert_eq!(prefs.settings.theme, ThemeChoice::Dark, "{older}");
+        }
+        for (raw, theme) in [
+            (r#"{"theme": "system"}"#, ThemeChoice::System),
+            (r#"{"theme": "light"}"#, ThemeChoice::Light),
+            (r#"{"theme": "dark"}"#, ThemeChoice::Dark),
+            (r#"{"theme": "sepia"}"#, ThemeChoice::System),
+        ] {
+            let prefs = UserPrefs::from_json(raw).unwrap();
+            assert_eq!(prefs.settings.theme, theme, "{raw}");
+        }
     }
 
     #[test]
@@ -572,6 +781,7 @@ mod tests {
             inspector_open: true,
             snap_to_keyframes: true,
             last_export_dir: None,
+            settings: Settings::default(),
         };
         first.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), first);
@@ -584,11 +794,86 @@ mod tests {
             inspector_open: false,
             snap_to_keyframes: false,
             last_export_dir: None,
+            settings: Settings::default(),
         };
         second.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), second);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_choice_costs_only_itself() {
+        let raw = r#"{
+            "theme": "system",
+            "jump_step": "30",
+            "export_folder": "somewhere",
+            "strip_metadata": true,
+            "volume": 0.35
+        }"#;
+        let parsed = UserPrefs::from_json(raw).expect("unknown choices keep the file");
+        assert_eq!(parsed.volume, 0.35);
+        assert_eq!(
+            parsed.settings,
+            Settings {
+                strip_metadata: true,
+                ..Settings::default()
+            }
+        );
+
+        let wrong_types =
+            r#"{"theme": 1, "jump_step": [10], "export_folder": null, "volume": 0.35}"#;
+        let parsed = UserPrefs::from_json(wrong_types).expect("so do values of another type");
+        assert_eq!(parsed.volume, 0.35);
+        assert_eq!(parsed.settings, Settings::default());
+
+        let no_path = UserPrefs::from_json(r#"{"export_folder": "fixed"}"#).unwrap();
+        assert_eq!(no_path.settings.export_folder, ExportFolder::LastUsed);
+        let path_first = r#"{"export_folder_path": "E:\\Exports", "export_folder": "fixed"}"#;
+        assert_eq!(
+            UserPrefs::from_json(path_first)
+                .unwrap()
+                .settings
+                .export_folder,
+            ExportFolder::Fixed(r"E:\Exports".into())
+        );
+    }
+
+    #[test]
+    fn export_folder_resolves_to_a_folder_or_beside_the_source() {
+        let here = std::env::temp_dir();
+        let last = Path::new(r"D:\Renders");
+        assert_eq!(ExportFolder::LastUsed.resolve(None), None);
+        assert_eq!(
+            ExportFolder::LastUsed.resolve(Some(last)),
+            Some(last.to_path_buf())
+        );
+        assert_eq!(ExportFolder::NextToSource.resolve(Some(last)), None);
+        assert_eq!(
+            ExportFolder::Fixed(here.clone()).resolve(Some(last)),
+            Some(here.clone())
+        );
+        let gone = here.join(format!("shear_no_such_folder_{}", std::process::id()));
+        assert_eq!(ExportFolder::Fixed(gone).resolve(Some(last)), None);
+    }
+
+    #[test]
+    fn the_diagnostics_summary_names_settings_without_any_path() {
+        let prefs = UserPrefs {
+            last_export_dir: Some(r"C:\Users\alice\Renders".into()),
+            settings: Settings {
+                theme: ThemeChoice::System,
+                export_folder: ExportFolder::Fixed(r"C:\Users\alice\Exports".into()),
+                strip_metadata: true,
+                jump_step: JumpStep::One,
+            },
+            ..UserPrefs::default()
+        };
+        assert_eq!(
+            prefs.summary(),
+            "volume=0.75 muted=false inspector_open=true window=1280x800 theme=system \
+             export_folder=fixed strip_metadata=true jump_step=1"
+        );
     }
 
     #[test]

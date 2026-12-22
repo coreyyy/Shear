@@ -11,7 +11,7 @@ Shear stays on official upstream `gpui 0.3.0` (Apache-2.0) and bundles the follo
 | Asset | Upstream project | License | Location in repository |
 | :--- | :--- | :--- | :--- |
 | `Geist` and `Geist Mono` variable and static TTF fonts | Vercel Inc. (`geist-font`) | SIL Open Font License 1.1 | `crates/app/assets/fonts/` |
-| Embedded SVG icon glyphs (50 glyphs) | [Lucide Icons](https://lucide.dev) | ISC | `crates/app/assets/icons/` |
+| Embedded SVG icon glyphs (53 glyphs) | [Lucide Icons](https://lucide.dev) | ISC | `crates/app/assets/icons/` |
 
 Transitive Rust crates in `Cargo.lock` are audited by `cargo-deny` (`deny.toml`). Windows x64 binaries compile permissive Rust dependencies only, while `gpui_platform` also lists platform-gated `MPL-2.0` crates (`dwrote`, `option-ext`, `cbindgen`) in `Cargo.lock`.
 

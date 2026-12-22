@@ -4,6 +4,7 @@ mod diagnostics;
 mod icons;
 mod player_bar;
 mod prefs;
+mod settings_window;
 mod state;
 mod theme;
 mod timeline;
@@ -24,9 +25,9 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext, Bounds, ClipboardItem, Context, Div,
     ExternalPaths, FocusHandle, Focusable, FontWeight, HoverListenerMode, Hsla, Image, ImageFormat,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels,
-    Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, TextRun, TitlebarOptions, Window,
-    WindowBounds, WindowControlArea, WindowOptions, canvas, div, font, img, point, prelude::*, px,
-    size, transparent_black,
+    Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, TextRun, TitlebarOptions,
+    WeakEntity, Window, WindowAppearance, WindowBounds, WindowControlArea, WindowOptions, canvas,
+    div, font, img, point, prelude::*, px, size, transparent_black,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shear_domain::{
@@ -82,10 +83,12 @@ use shear_win_platform::ipc::{
     DEFAULT_IPC_PIPE_NAME, IpcServer, bring_to_front, try_send_to_running_instance,
 };
 use shear_win_platform::taskbar::TaskbarProgress;
+use shear_win_platform::window::set_dark_frame;
 
 use crate::icons::{Glyph, icon, icon_tinted};
 use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
-use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
+use crate::prefs::{Settings, UserPrefs, default_prefs_path, push_json_escaped_string};
+use crate::settings_window::{SettingsTab, SettingsWindow};
 use crate::state::{
     EditSnapshot, SegmentSpec, SizeLimitEditor, ThumbLruCache, TimecodeEditor,
     nearest_boundary_index,
@@ -101,10 +104,10 @@ use crate::ui_kit::{
     ButtonStyle, SCROLLBAR_TRACK_INSET, SHEET_COL_GAP, SHEET_LABEL_WIDTH, SegChoice,
     TimecodeTarget, badge, badge_active, badge_warn, bar_button, button, button_with_icon,
     compute_scrollbar_geometry, format_compact_timecode, format_duration_compact, format_timecode,
-    icon_button, inline_pill, inspector_scroll_chrome, inspector_tooltip, kbd, middle_truncate,
-    nav_tab, parse_shorthand_timecode_target, progress_bar, rounded_tenths, section_label,
-    segmented_choice, segmented_track_with_pad, selected_segment, sheet_row, toggle,
-    toolbar_divider, tooltip, window_caption_controls,
+    icon_button, inline_pill, inspector_scroll_chrome, inspector_tooltip, middle_truncate, nav_tab,
+    parse_shorthand_timecode_target, progress_bar, rounded_tenths, section_label, segmented_choice,
+    segmented_track_with_pad, selected_segment, sheet_row, toggle, toolbar_divider, tooltip,
+    window_caption_controls,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,7 +115,6 @@ enum InspectorTab {
     Segments,
     Streams,
     Export,
-    Shortcuts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +122,6 @@ enum ScrollPane {
     Segments,
     Streams,
     Export,
-    Shortcuts,
     Merge,
 }
 
@@ -130,7 +131,6 @@ impl From<InspectorTab> for ScrollPane {
             InspectorTab::Segments => Self::Segments,
             InspectorTab::Streams => Self::Streams,
             InspectorTab::Export => Self::Export,
-            InspectorTab::Shortcuts => Self::Shortcuts,
         }
     }
 }
@@ -2278,22 +2278,6 @@ fn fit_source_location_to_width(
     )
 }
 
-fn fit_shortcuts_version_to_width(window: &Window, theme: &Theme, max_width: Pixels) -> String {
-    let spec = TextSpec::new(&theme.font_sans, px(Theme::TEXT_XS), FontWeight::NORMAL);
-    let fits = |text: &str| {
-        shape_line_width(window, spec.font_family, spec.font_size, spec.weight, text) <= max_width
-    };
-    let full = format!("Shear v{} (offline)", diagnostics::app_version());
-    if fits(&full) {
-        return full;
-    }
-    let short = format!("Shear v{}", diagnostics::app_version());
-    if fits(&short) {
-        return short;
-    }
-    fit_text_preserving_suffix_to_width(window, spec, max_width, "", &short, "")
-}
-
 fn fit_split_preview_to_width(
     window: &Window,
     font_family: &SharedString,
@@ -2971,11 +2955,6 @@ fn step_volume_by_delta(cur_vol: f64, muted: bool, delta: f64) -> f64 {
     let base = if muted { 0.0 } else { cur_vol.clamp(0.0, 1.0) };
     let next = (base + delta).clamp(0.0, 1.0);
     if next < 0.005 { 0.0 } else { next }
-}
-
-fn step_scroll_offset(cur_y: f32, max_y: f32, delta_y: f32) -> f32 {
-    let max_scroll = max_y.max(0.0);
-    (cur_y + delta_y).clamp(-max_scroll, 0.0)
 }
 
 fn estimate_media_fps(media: &IndexedMedia) -> Option<u32> {
@@ -4116,7 +4095,7 @@ struct MergeQueueState {
     saved_order: Vec<u64>,
     /// Choosing the suggested output opens every clip to compare files, too slow for every frame.
     suggested_output: RefCell<Option<SuggestedMergeOutput>>,
-    /// Folder the suggested output goes in, fixed when the queue opens. `None` is the first clip's.
+    /// Folder the suggested output goes in. `None` is the first clip's.
     output_dir: Option<PathBuf>,
 }
 
@@ -4371,6 +4350,11 @@ impl MergeQueueState {
         }
     }
 
+    fn set_output_dir(&mut self, dir: Option<PathBuf>) {
+        self.output_dir = dir;
+        self.suggested_output.take();
+    }
+
     fn can_merge(&self, exporting: bool) -> bool {
         !exporting
             && self.probing_count() == 0
@@ -4395,7 +4379,6 @@ struct ShearApp {
     focus_handle: FocusHandle,
     tc_focus: FocusHandle,
     volume_focus: FocusHandle,
-    help_scroll_focus: FocusHandle,
     parent_hwnd: isize,
     // Declared BEFORE `video_host` so `libmpv` terminates before `ChildVideoHost` destroys the HWND.
     playback: Option<PlaybackActor>,
@@ -4484,7 +4467,6 @@ struct ShearApp {
     trim_scroll: ScrollHandle,
     streams_scroll: ScrollHandle,
     export_scroll: ScrollHandle,
-    shortcuts_scroll: ScrollHandle,
     merge_scroll: ScrollHandle,
     merge_errors_scroll: ScrollHandle,
     merge_ready_scroll: ScrollHandle,
@@ -4518,8 +4500,9 @@ struct ShearApp {
     export_container: ContainerFormat,
     user_chose_container: bool,
     planned_export_path: Option<PathBuf>,
-    /// Folder of the last finished export. Suggested outputs go here instead of beside the source.
     last_export_dir: Option<PathBuf>,
+    /// Folder suggested outputs go in. `None` is beside the source.
+    export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
     strip_metadata: bool,
     replace_existing: bool,
@@ -4538,6 +4521,8 @@ struct ShearApp {
     force_close_confirmed: bool,
     is_automated_run: bool,
     prefs_path: PathBuf,
+    settings: Settings,
+    settings_window: WeakEntity<SettingsWindow>,
     recent_files: Vec<PathBuf>,
     cleared_recent_files: Option<Vec<PathBuf>>,
     recent_files_path: PathBuf,
@@ -4635,7 +4620,6 @@ impl ShearApp {
         let focus_handle = cx.focus_handle();
         let tc_focus = cx.focus_handle();
         let volume_focus = cx.focus_handle();
-        let help_scroll_focus = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let init_vp = window.viewport_size();
         let init_w = f32::from(init_vp.width);
@@ -4653,6 +4637,12 @@ impl ShearApp {
                 view.clear_pointer_hovers();
                 cx.notify();
             }
+        })
+        .detach();
+
+        keep_frame_in_theme(window, cx);
+        cx.observe_window_appearance(window, |view, window, cx| {
+            view.apply_theme(window.appearance(), cx);
         })
         .detach();
 
@@ -4681,7 +4671,6 @@ impl ShearApp {
             focus_handle,
             tc_focus,
             volume_focus,
-            help_scroll_focus,
             parent_hwnd,
             video_host,
             last_video_phys: Rc::new(Cell::new((0, 0, 0, 0))),
@@ -4763,7 +4752,6 @@ impl ShearApp {
             trim_scroll: ScrollHandle::new(),
             streams_scroll: ScrollHandle::new(),
             export_scroll: ScrollHandle::new(),
-            shortcuts_scroll: ScrollHandle::new(),
             merge_scroll: ScrollHandle::new(),
             merge_errors_scroll: ScrollHandle::new(),
             merge_ready_scroll: ScrollHandle::new(),
@@ -4783,6 +4771,7 @@ impl ShearApp {
             inspector_open: prefs.inspector_open,
             snap_to_keyframes: prefs.snap_to_keyframes,
             last_export_dir: prefs.last_export_dir.filter(|dir| dir.is_dir()),
+            export_dir: None,
             inspector: InspectorState::new(InspectorTab::Segments),
             export_mode: ExportMode::Lossless,
             transcode_config: TranscodeConfig::default(),
@@ -4796,7 +4785,7 @@ impl ShearApp {
             user_chose_container: false,
             planned_export_path: None,
             export_rotation_cw: 0,
-            strip_metadata: false,
+            strip_metadata: prefs.settings.strip_metadata,
             replace_existing: false,
             merge_gen: JobGen(0),
             merge_queue: None,
@@ -4811,11 +4800,14 @@ impl ShearApp {
             force_close_confirmed: false,
             is_automated_run,
             prefs_path: default_prefs_path(),
+            settings: prefs.settings,
+            settings_window: WeakEntity::new_invalid(),
             recent_files,
             cleared_recent_files: None,
             recent_files_path,
             saved_window_size: initial_window_size,
         };
+        app.refresh_export_dir();
 
         if let Some(clip) = initial_clip {
             if !extra_initial_clips.is_empty() {
@@ -5098,8 +5090,8 @@ impl ShearApp {
             PlayerKey::TogglePlay => self.toggle_play_pause(),
             PlayerKey::StepBack => self.step_frames(-1),
             PlayerKey::StepForward => self.step_frames(1),
-            PlayerKey::JumpBack => self.seek_relative_seconds(-5.0),
-            PlayerKey::JumpForward => self.seek_relative_seconds(5.0),
+            PlayerKey::JumpBack => self.jump(false),
+            PlayerKey::JumpForward => self.jump(true),
             PlayerKey::PreviousStop => self.jump_to_adjacent_nav(false),
             PlayerKey::NextStop => self.jump_to_adjacent_nav(true),
             PlayerKey::ShuttleReverse => self.shuttle_reverse(),
@@ -5524,6 +5516,7 @@ impl ShearApp {
         if self.export_container.is_audio_only() && self.export_mode != ExportMode::Lossless {
             self.export_mode = ExportMode::Lossless;
         }
+        self.refresh_export_dir();
         self.current_source_bytes = file_len_extended(&path);
         self.current_path = Some(path.clone());
         self.cleared_recent_files = None;
@@ -5582,7 +5575,7 @@ impl ShearApp {
         self.export_rotation_cw = 0;
         self.inspector.close_export_controls();
         self.export_adjust_unfolded = false;
-        self.strip_metadata = false;
+        self.strip_metadata = self.settings.strip_metadata;
         self.replace_existing = false;
         // A merge's receipt belongs to its queue, not to the clip the stage happens to preview.
         if self.merge_queue.is_none() {
@@ -5932,6 +5925,7 @@ impl ShearApp {
             inspector_open: self.inspector_open,
             snap_to_keyframes: self.snap_to_keyframes,
             last_export_dir: self.last_export_dir.clone(),
+            settings: self.settings.clone(),
         }
         .clamped()
     }
@@ -5973,8 +5967,41 @@ impl ShearApp {
         };
         if self.last_export_dir.as_deref() != Some(dir) {
             self.last_export_dir = Some(dir.to_path_buf());
+            self.refresh_export_dir();
             self.persist_prefs();
         }
+    }
+
+    /// Reads the disk, so never call it from render.
+    fn refresh_export_dir(&mut self) {
+        self.export_dir = self
+            .settings
+            .export_folder
+            .resolve(self.last_export_dir.as_deref());
+    }
+
+    fn change_settings(&mut self, next: Settings, cx: &mut Context<Self>) {
+        let previous = std::mem::replace(&mut self.settings, next);
+        if self.settings.strip_metadata != previous.strip_metadata && self.active_export.is_none() {
+            self.set_strip_metadata(self.settings.strip_metadata);
+            if let Some(queue) = &mut self.merge_queue {
+                queue.strip_metadata = self.settings.strip_metadata;
+            }
+        }
+        if self.settings.export_folder != previous.export_folder {
+            self.refresh_export_dir();
+            if let Some(queue) = &mut self.merge_queue {
+                queue.set_output_dir(self.export_dir.clone());
+            }
+        }
+        if self.settings.theme != previous.theme {
+            self.apply_theme(cx.window_appearance(), cx);
+        }
+        self.persist_prefs();
+    }
+
+    fn apply_theme(&self, system: WindowAppearance, cx: &mut App) {
+        Theme::resolve(self.settings.theme, system).apply(cx);
     }
 
     fn record_recent_file(&mut self, path: PathBuf) {
@@ -7054,12 +7081,13 @@ impl ShearApp {
         self.seek_to_frame(target);
     }
 
-    fn seek_relative_seconds(&mut self, delta_sec: f64) {
+    fn jump(&mut self, forward: bool) {
         if self.media.is_none() || self.duration_sec <= 0.0 {
             return;
         }
-        let target = (self.playhead_sec + delta_sec).clamp(0.0, self.duration_sec);
-        self.seek_to_seconds(target);
+        let step = self.settings.jump_step.seconds();
+        let delta = if forward { step } else { -step };
+        self.seek_to_seconds((self.playhead_sec + delta).clamp(0.0, self.duration_sec));
     }
 
     fn toggle_play_pause(&mut self) {
@@ -7920,6 +7948,13 @@ impl ShearApp {
             .any(|s| s.kind == StreamKind::Video && effective.contains(&s.index))
     }
 
+    fn set_strip_metadata(&mut self, strip: bool) {
+        let had_video = self.current_has_enabled_video();
+        self.strip_metadata = strip;
+        self.inspector.export_open_row = None;
+        self.sync_container_after_stream_change(had_video);
+    }
+
     fn sync_container_after_stream_change(&mut self, had_video_before: bool) {
         let (Some(media), Some(path), Some(snap)) =
             (&self.media, &self.current_path, self.effective_snapshot())
@@ -8669,7 +8704,7 @@ impl ShearApp {
             armed,
             self.is_multi_file_export(),
             self.planned_export_path.as_deref(),
-            self.last_export_dir.as_deref(),
+            self.export_dir.as_deref(),
         )
     }
 
@@ -9434,7 +9469,9 @@ impl ShearApp {
         if self.merge_queue.is_none() {
             self.merge_gen = self.merge_gen.next();
             let mut queue = MergeQueueState::new(self.merge_gen);
-            queue.output_dir.clone_from(&self.last_export_dir);
+            self.refresh_export_dir();
+            queue.output_dir.clone_from(&self.export_dir);
+            queue.strip_metadata = self.settings.strip_metadata;
             self.merge_queue = Some(queue);
             self.last_exported = None;
         }
@@ -10953,11 +10990,11 @@ impl ShearApp {
         if alt && !ctrl && !shift {
             match key {
                 "left" => {
-                    self.seek_relative_seconds(-5.0);
+                    self.jump(false);
                     cx.notify();
                 }
                 "right" => {
-                    self.seek_relative_seconds(5.0);
+                    self.jump(true);
                     cx.notify();
                 }
                 "up" => {
@@ -11076,10 +11113,8 @@ impl ShearApp {
                 self.set_inspector_open(true);
                 self.inspector.select_tab(InspectorTab::Export);
             }
-            (false, _, "?") => {
-                self.set_inspector_open(true);
-                self.inspector.select_tab(InspectorTab::Shortcuts);
-            }
+            (true, false, ",") => self.open_settings(SettingsTab::General, window, cx),
+            (false, _, "?") => self.open_settings(SettingsTab::Shortcuts, window, cx),
             (false, false, "backspace") | (false, false, "delete") => {
                 if let Some(selected) = self.merge_queue.as_ref().map(|q| q.selected_idx) {
                     if self.active_export.is_none() {
@@ -11131,7 +11166,6 @@ impl ShearApp {
             && self.inspector.tab != InspectorTab::Export;
         let has_context = has_media || in_merge_mode;
         let show_merge_button = has_media && !in_merge_mode;
-        let show_inspector_toggle = has_context || show_inspector;
         let show_export_top = has_context && (!show_inspector || show_progress);
         let export_top_label = match &self.active_export {
             Some(job) => format!("{:.0}%", job.fraction * 100.0),
@@ -11148,7 +11182,8 @@ impl ShearApp {
                 FontWeight::SEMIBOLD,
                 "Shear",
             ));
-        let mut fixed_w = px(12.0) + brand_w + px(4.0) + px(Theme::CAPTION_BUTTON_WIDTH * 3.0);
+        let mut fixed_w =
+            px(12.0) + brand_w + px(Theme::BUTTON_HEIGHT) + px(Theme::CAPTION_BUTTON_WIDTH * 3.0);
         let mut fixed_children = 3usize;
         if full_file_name.is_some() {
             fixed_w += px(1.0);
@@ -11163,8 +11198,8 @@ impl ShearApp {
                     FontWeight::MEDIUM,
                     "Open",
                 ));
-            fixed_w += px(Theme::BUTTON_HEIGHT * 2.0 + 1.0) + open_w;
-            fixed_children += 4;
+            fixed_w += px(Theme::BUTTON_HEIGHT * 3.0 + 1.0) + open_w;
+            fixed_children += 5;
             if show_merge_button {
                 let merge_w = px(24.0 + 2.0 + 13.0 + 8.0)
                     + ceil_px(shape_line_width(
@@ -11177,10 +11212,6 @@ impl ShearApp {
                 fixed_w += merge_w;
                 fixed_children += 1;
             }
-        }
-        if show_inspector_toggle {
-            fixed_w += px(Theme::BUTTON_HEIGHT);
-            fixed_children += 1;
         }
         if show_export_top {
             let export_font = if self.active_export.is_some() {
@@ -11483,7 +11514,14 @@ impl ShearApp {
                     )
                 })
             })
-            .when(show_inspector_toggle, |bar| {
+            .child(
+                icon_button("btn-settings", theme, Glyph::Settings, false, false)
+                    .debug_selector(|| "btn-settings".into())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(SettingsTab::General, window, cx);
+                    })),
+            )
+            .when(has_context, |bar| {
                 bar.child(
                     icon_button(
                         "btn-toggle-inspector",
@@ -11494,9 +11532,6 @@ impl ShearApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_inspector_open(!show_inspector);
-                        if show_inspector && !has_context {
-                            this.inspector.select_tab(InspectorTab::Segments);
-                        }
                         cx.notify();
                     })),
                 )
@@ -11523,7 +11558,6 @@ impl ShearApp {
                     })),
                 )
             })
-            .child(div().flex_none().w(px(4.0)))
             .child(window_caption_controls(theme, window))
     }
 
@@ -11562,20 +11596,7 @@ impl ShearApp {
                         cx.notify();
                     }),
                 )
-            }))
-            .child(div().flex_1())
-            .child(
-                nav_tab(
-                    "insp-shortcuts",
-                    theme,
-                    "Shortcuts",
-                    active_tab == InspectorTab::Shortcuts,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.inspector.select_tab(InspectorTab::Shortcuts);
-                    cx.notify();
-                })),
-            );
+            }));
 
         let (body, receipt_in_body) = match active_tab {
             InspectorTab::Segments => (
@@ -11591,11 +11612,6 @@ impl ShearApp {
             InspectorTab::Export => {
                 self.render_export_tab(theme, window, cx, kept_segments, snap_opt, streams)
             }
-            InspectorTab::Shortcuts => (
-                self.render_shortcuts_tab(theme, window, cx)
-                    .into_any_element(),
-                false,
-            ),
         };
 
         let has_receipt = self.active_receipt().is_some();
@@ -12374,7 +12390,7 @@ impl ShearApp {
                 })
         };
 
-        let row_hover_bg = theme.surface_raised;
+        let row_hover_bg = theme.card_hover;
         let row_press_bg = theme.element_active;
         let row_hover_border = theme.border_strong;
         let change_hover_bg = theme.element_hover;
@@ -12414,7 +12430,7 @@ impl ShearApp {
                 let insert_bottom = active_drag.is_some_and(|(from, to)| to == idx && to > from);
                 let can_up = idx > 0 && !exporting;
                 let can_down = idx + 1 < clip_count && !exporting;
-                let card_hover = theme.surface_card.opacity(0.85);
+                let card_hover = theme.quiet_card_hover;
                 let card_press = theme.element_active;
                 let card_hover_border = theme.border;
                 let btn_hover = theme.element_hover;
@@ -12953,7 +12969,6 @@ impl ShearApp {
             ScrollPane::Segments => &self.trim_scroll,
             ScrollPane::Streams => &self.streams_scroll,
             ScrollPane::Export => &self.export_scroll,
-            ScrollPane::Shortcuts => &self.shortcuts_scroll,
             ScrollPane::Merge => &self.merge_scroll,
         }
     }
@@ -16454,10 +16469,7 @@ impl ShearApp {
                                 if this.active_export.is_some() {
                                     return;
                                 }
-                                let had_video = this.current_has_enabled_video();
-                                this.strip_metadata = !this.strip_metadata;
-                                this.inspector.export_open_row = None;
-                                this.sync_container_after_stream_change(had_video);
+                                this.set_strip_metadata(!this.strip_metadata);
                                 cx.notify();
                             }))
                             .child(
@@ -17357,251 +17369,25 @@ impl ShearApp {
         )
     }
 
-    fn render_shortcuts_tab(
+    fn diagnostics_context(
         &self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        use ShortcutToken::{Gesture, Key, Sep};
-
-        let focus_ring = theme.focus_ring_inset_shadows();
-        let footer_row_w = px(INSPECTOR_CONTENT_W);
-        let diag_btn_w = px(16.0 + 2.0)
-            + px(f32::from(shape_line_width(
-                window,
-                &theme.font_sans,
-                px(Theme::TEXT_XS),
-                FontWeight::MEDIUM,
-                "Save diagnostics",
-            ))
-            .ceil());
-        let version_max_w = (footer_row_w - diag_btn_w - px(8.0) - px(1.0)).max(px(48.0));
-        let version_label = fit_shortcuts_version_to_width(window, theme, version_max_w);
-        let version_sel = format!("shortcuts-version:{version_label}");
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                self.wrap_inspector_scroll(
-                    theme,
-                    cx,
-                    InspectorTab::Shortcuts,
-                    div()
-                        .id("shortcuts-scroll")
-                        .debug_selector(|| "shortcuts-scroll".into())
-                        .track_focus(&self.help_scroll_focus)
-                        .tab_index(0)
-                        .focus_visible(move |s| s.shadow(focus_ring.clone()))
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.shortcuts_scroll)
-                        .px(px(12.0))
-                        .py(px(SHORTCUTS_PADDING))
-                        .flex()
-                        .flex_col()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.modifiers.control || ev.keystroke.modifiers.alt {
-                                return;
-                            }
-                            let max_y = f32::from(this.shortcuts_scroll.max_offset().y).max(0.0);
-                            let cur_y = f32::from(this.shortcuts_scroll.offset().y);
-                            let next_y: Option<f32> = match ev.keystroke.key.as_str() {
-                                "up" => Some(step_scroll_offset(cur_y, max_y, 40.0)),
-                                "down" => Some(step_scroll_offset(cur_y, max_y, -40.0)),
-                                "pageup" => Some(step_scroll_offset(cur_y, max_y, 180.0)),
-                                "pagedown" => Some(step_scroll_offset(cur_y, max_y, -180.0)),
-                                "home" => Some(0.0),
-                                "end" => Some(-max_y),
-                                _ => None,
-                            };
-                            if let Some(next_y) = next_y {
-                                this.shortcuts_scroll.set_offset(point(px(0.0), px(next_y)));
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                        .children(
-                            SHORTCUT_GROUPS
-                                .iter()
-                                .enumerate()
-                                .map(|(group_idx, items)| {
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .flex_col()
-                                        .when(group_idx > 0, |el| {
-                                            el.mt(px(SHORTCUTS_DIVIDER_GAP))
-                                                .pt(px(SHORTCUTS_DIVIDER_GAP))
-                                                .border_t_1()
-                                                .border_color(theme.border_faint)
-                                        })
-                                        .children(items.iter().map(
-                                            |&(label, show_pin_icon, tokens)| {
-                                                div()
-                                                    .debug_selector(move || {
-                                                        format!("shortcuts-row:{label}")
-                                                    })
-                                                    .h(px(SHORTCUTS_ROW_HEIGHT))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .overflow_hidden()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .overflow_hidden()
-                                                                    .whitespace_nowrap()
-                                                                    .text_size(px(Theme::TEXT_SM))
-                                                                    .text_color(theme.text_muted)
-                                                                    .child(label),
-                                                            )
-                                                            .when(show_pin_icon, |row| {
-                                                                row.child(icon(
-                                                                    Glyph::DiamondFilled,
-                                                                    10.0,
-                                                                    theme.marker_pin,
-                                                                ))
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .children(tokens.iter().map(|&tok| {
-                                                                match tok {
-                                                                    Key(k) => kbd(theme, k)
-                                                                        .into_any_element(),
-                                                                    Gesture(g) => div()
-                                                                        .flex_none()
-                                                                        .font_family(
-                                                                            theme.font_sans.clone(),
-                                                                        )
-                                                                        .text_size(px(
-                                                                            Theme::TEXT_SM,
-                                                                        ))
-                                                                        .text_color(
-                                                                            theme.text_muted,
-                                                                        )
-                                                                        .whitespace_nowrap()
-                                                                        .child(g)
-                                                                        .into_any_element(),
-                                                                    Sep(sep) => div()
-                                                                        .flex_none()
-                                                                        .px(px(0.5))
-                                                                        .text_size(px(
-                                                                            Theme::TEXT_KBD,
-                                                                        ))
-                                                                        .text_color(
-                                                                            theme.text_faint,
-                                                                        )
-                                                                        .child(sep)
-                                                                        .into_any_element(),
-                                                                }
-                                                            })),
-                                                    )
-                                            },
-                                        ))
-                                }),
-                        ),
-                ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "shortcuts-footer".into())
-                    .flex_none()
-                    .px(px(12.0))
-                    .py(px(2.0))
-                    .border_t_1()
-                    .border_color(theme.border_faint)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .debug_selector(move || version_sel.clone())
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(Theme::TEXT_XS))
-                            .text_color(theme.text_faint)
-                            .child(version_label),
-                    )
-                    .child(
-                        button(
-                            "save-diagnostics-btn",
-                            theme,
-                            "Save diagnostics",
-                            ButtonStyle::Secondary,
-                        )
-                        .debug_selector(|| "save-diagnostics-btn".into())
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .text_size(px(Theme::TEXT_XS))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let vp = window.viewport_size();
-                            let ctx = diagnostics::RuntimeDiagnosticsContext {
-                                media_bin_dir: Some(this.media_bin_dir.clone()),
-                                active_vo: this.active_vo.clone(),
-                                active_hwdec: this.active_hwdec.clone(),
-                                dpi_scale_pct: Some((window.scale_factor() * 100.0).round() as u32),
-                                window_size: Some((f32::from(vp.width), f32::from(vp.height))),
-                                prefs_summary: Some(format!(
-                                    "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0}",
-                                    this.volume,
-                                    this.muted,
-                                    this.inspector_open,
-                                    this.saved_window_size.0,
-                                    this.saved_window_size.1
-                                )),
-                                encoders_summary: Some(format!(
-                                    "h264_mf={} hevc_mf={} av1_mf={}",
-                                    this.available_encoders.h264_mf,
-                                    this.available_encoders.hevc_mf,
-                                    this.available_encoders.av1_mf
-                                )),
-                            };
-                            let target = diagnostics::default_diagnostics_report_path();
-                            match diagnostics::write_diagnostics_report(&target, &ctx) {
-                                Ok(saved) => {
-                                    this.set_transient_status(format!(
-                                        "Saved {}",
-                                        file_display_name(&saved)
-                                    ));
-                                    let bg = cx.background_executor().clone();
-                                    cx.spawn(async move |_, _| {
-                                        let _ = run_on_sta_thread(
-                                            &bg,
-                                            "shear-reveal-diag",
-                                            move || reveal_in_explorer(&[saved]),
-                                        )
-                                        .await;
-                                    })
-                                    .detach();
-                                }
-                                Err(err) => {
-                                    this.set_persistent_status(
-                                        format!("Diagnostics failed: {err}"),
-                                        true,
-                                    );
-                                }
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            )
+        dpi_scale_pct: Option<u32>,
+        window_size: Option<(f32, f32)>,
+    ) -> diagnostics::RuntimeDiagnosticsContext {
+        diagnostics::RuntimeDiagnosticsContext {
+            media_bin_dir: Some(self.media_bin_dir.clone()),
+            active_vo: self.active_vo.clone(),
+            active_hwdec: self.active_hwdec.clone(),
+            dpi_scale_pct,
+            window_size,
+            prefs_summary: Some(self.current_prefs().summary()),
+            encoders_summary: Some(format!(
+                "h264_mf={} hevc_mf={} av1_mf={}",
+                self.available_encoders.h264_mf,
+                self.available_encoders.hevc_mf,
+                self.available_encoders.av1_mf
+            )),
+        }
     }
 
     fn handle_timeline_scroll(&mut self, ev: &ScrollEvent) {
@@ -18182,9 +17968,9 @@ impl ShearApp {
                                     )
                                 } else if show_deck_align {
                                     let align_bg = theme.warning.opacity(0.14);
-                                    let align_border = theme.warning.opacity(0.52);
+                                    let align_border = theme.warning_outline;
                                     let align_hover_bg = theme.warning.opacity(0.22);
-                                    let align_hover_border = theme.warning.opacity(0.68);
+                                    let align_hover_border = theme.warning_outline_hover;
                                     let align_press_bg = theme.warning.opacity(0.28);
                                     let align_focus = focus_ring.clone();
                                     row.child(
@@ -18351,16 +18137,17 @@ impl ShearApp {
                             )
                             .child(
                                 bar_button(
-                                    "btn-back-5s",
+                                    "btn-jump-back",
                                     theme,
                                     Glyph::Rewind,
                                     Theme::BUTTON_HEIGHT,
                                     false,
                                     false,
                                 )
+                                .debug_selector(|| "btn-jump-back".into())
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.seek_relative_seconds(-5.0);
+                                        this.jump(false);
                                         cx.notify();
                                     },
                                 )),
@@ -18402,16 +18189,17 @@ impl ShearApp {
                             )
                             .child(
                                 bar_button(
-                                    "btn-fwd-5s",
+                                    "btn-jump-forward",
                                     theme,
                                     Glyph::FastForward,
                                     Theme::BUTTON_HEIGHT,
                                     false,
                                     false,
                                 )
+                                .debug_selector(|| "btn-jump-forward".into())
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.seek_relative_seconds(5.0);
+                                        this.jump(true);
                                         cx.notify();
                                     },
                                 )),
@@ -19401,120 +19189,6 @@ const TRIM_HEADER_GAP: f32 = 4.0;
 const TRIM_HEADER_RIGHT_GAP: f32 = 4.0;
 const TRIM_DEL_BTN_SIZE: f32 = 24.0;
 
-#[derive(Clone, Copy)]
-enum ShortcutToken {
-    Key(&'static str),
-    Gesture(&'static str),
-    Sep(&'static str),
-}
-
-type ShortcutRow = (&'static str, bool, &'static [ShortcutToken]);
-
-const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
-    use ShortcutToken::{Gesture, Key, Sep};
-    [
-        &[
-            (
-                "Play / preview export",
-                false,
-                &[Key("Space"), Sep("/"), Key("P")],
-            ),
-            ("Jump −5s / +5s", false, &[Key("Alt"), Key("←/→")]),
-            (
-                "Previous / next pin or cut",
-                false,
-                &[Key("Shift"), Key("←/→")],
-            ),
-            (
-                "Step frame",
-                false,
-                &[Key(","), Key("."), Sep("/"), Key("←/→")],
-            ),
-            (
-                "Shuttle / loop",
-                false,
-                &[Key("J"), Key("K"), Key("L"), Sep("/"), Key("\\")],
-            ),
-            (
-                "Playback speed",
-                false,
-                &[Key("Shift"), Key("<"), Sep("/"), Key(">")],
-            ),
-            ("Go to time", false, &[Key("G"), Sep("/"), Gesture("Click")]),
-        ],
-        &[
-            (
-                "Trim in / out",
-                false,
-                &[Key("I"), Sep("/"), Key("O"), Sep("/"), Gesture("Drag")],
-            ),
-            ("Toggle pin", true, &[Key("M")]),
-            ("Split / add clip", false, &[Key("S"), Sep("/"), Key("A")]),
-            ("Context menu", false, &[Gesture("Right-click")]),
-            ("Bypass snapping", false, &[Gesture("Hold"), Key("Alt")]),
-            (
-                "Reorder / remove clip",
-                false,
-                &[Key("Alt"), Key("↑/↓"), Sep("/"), Key("Del")],
-            ),
-        ],
-        &[
-            (
-                "Scrub / pan",
-                false,
-                &[Gesture("Drag"), Sep("/"), Key("Shift"), Gesture("Scroll")],
-            ),
-            ("Fine scrub", false, &[Key("Shift"), Gesture("Drag")]),
-            (
-                "Zoom / fit",
-                false,
-                &[
-                    Gesture("Scroll"),
-                    Sep("/"),
-                    Gesture("Dbl-click"),
-                    Sep("/"),
-                    Key("0"),
-                ],
-            ),
-            ("Volume +5% / −5%", false, &[Key("Shift"), Key("↑/↓")]),
-            (
-                "Undo / redo",
-                false,
-                &[Key("Ctrl"), Key("Z"), Sep("/"), Key("Y")],
-            ),
-            (
-                "Save PNG frame",
-                false,
-                &[Key("Ctrl"), Key("Shift"), Key("S")],
-            ),
-            ("Copy export", false, &[Key("Ctrl"), Key("Shift"), Key("C")]),
-            (
-                "Previous / next file",
-                false,
-                &[Key("PgUp"), Sep("/"), Key("PgDn")],
-            ),
-            ("Switch tabs", false, &[Key("1"), Key("2"), Key("3")]),
-            ("Open media", false, &[Key("Ctrl"), Key("O")]),
-        ],
-    ]
-};
-
-const SHORTCUTS_PADDING: f32 = 4.0;
-const SHORTCUTS_ROW_HEIGHT: f32 = 20.0;
-const SHORTCUTS_DIVIDER_GAP: f32 = 2.0;
-#[cfg(test)]
-const SHORTCUTS_FOOTER_HEIGHT: f32 = 29.0;
-
-#[cfg(test)]
-#[must_use]
-fn shortcuts_content_height_px() -> f32 {
-    let total_rows: usize = SHORTCUT_GROUPS.iter().map(|rows| rows.len()).sum();
-    let dividers = SHORTCUT_GROUPS.len().saturating_sub(1);
-    2.0 * SHORTCUTS_PADDING
-        + dividers as f32 * (2.0 * SHORTCUTS_DIVIDER_GAP + 1.0)
-        + total_rows as f32 * SHORTCUTS_ROW_HEIGHT
-}
-
 fn visible_keyframe_window(
     total: usize,
     current_pos: usize,
@@ -19887,10 +19561,7 @@ impl Render for ShearApp {
         let (can_undo, can_redo) = self.history_steps();
         let show_video_host = self.shows_video_host();
         let video_in_stage = show_video_host && self.full_screen.is_none();
-        let show_inspector = self.inspector_open
-            && (has_media
-                || self.merge_queue.is_some()
-                || self.inspector.tab == InspectorTab::Shortcuts);
+        let show_inspector = self.inspector_open && (has_media || self.merge_queue.is_some());
         let show_audio_stage = has_media && !show_video_host;
         let stage_w = if show_inspector {
             (f32::from(window.viewport_size().width) - Theme::INSPECTOR_WIDTH).max(0.0)
@@ -20697,6 +20368,18 @@ fn extract_win32_hwnd(window: &Window) -> isize {
         RawWindowHandle::Win32(h) => h.hwnd.get(),
         _ => 0,
     }
+}
+
+/// GPUI draws the native frame in Windows' own theme, when the window opens and each time Windows
+/// changes, so both need answering.
+fn keep_frame_in_theme<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
+    let hwnd = extract_win32_hwnd(window);
+    let sync = move |cx: &App| set_dark_frame(hwnd, Theme::of(cx).is_dark);
+    sync(cx);
+    cx.observe_global_in::<Theme>(window, move |_, _, cx| sync(cx))
+        .detach();
+    cx.observe_window_appearance(window, move |_, _, cx| sync(cx))
+        .detach();
 }
 
 #[cfg(windows)]
@@ -21649,7 +21332,7 @@ fn render_empty_caliper_emblem(theme: &Theme) -> Div {
                                 .w(px(2.0))
                                 .h(px(h))
                                 .rounded_full()
-                                .bg(theme.waveform_idle())
+                                .bg(theme.waveform_idle)
                         })),
                 )
                 .child(trim_handle()),
@@ -21719,14 +21402,7 @@ fn main() {
             active_hwdec: "n/a".to_owned(),
             dpi_scale_pct: None,
             window_size: Some((prefs.window_width, prefs.window_height)),
-            prefs_summary: Some(format!(
-                "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0}",
-                prefs.volume,
-                prefs.muted,
-                prefs.inspector_open,
-                prefs.window_width,
-                prefs.window_height
-            )),
+            prefs_summary: Some(prefs.summary()),
             encoders_summary: Some(encoders),
         };
         let out_path = target_opt.unwrap_or_else(diagnostics::default_diagnostics_report_path);
@@ -21808,7 +21484,7 @@ fn main() {
 
     app.run(move |cx: &mut App| {
         theme::register_fonts(cx);
-        Theme::install_default(cx);
+        Theme::resolve(prefs.settings.theme, cx.window_appearance()).apply(cx);
 
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let opts = WindowOptions {
@@ -21850,6 +21526,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prefs::ThemeChoice;
     use shear_domain::{MergeAudioStream, MergeVideoStream, VideoPicture};
     use shear_domain::{StreamInfo, Timebase, check_export_compatibility};
 
@@ -23760,14 +23437,6 @@ mod tests {
             false
         ));
         assert!(should_show_inspector_footer(
-            InspectorTab::Shortcuts,
-            &status,
-            false,
-            false,
-            false,
-            false
-        ));
-        assert!(should_show_inspector_footer(
             InspectorTab::Export,
             &status,
             false,
@@ -23809,7 +23478,6 @@ mod tests {
         for tab in [
             InspectorTab::Segments,
             InspectorTab::Streams,
-            InspectorTab::Shortcuts,
             InspectorTab::Export,
         ] {
             assert!(!should_show_inspector_footer(
@@ -23836,7 +23504,6 @@ mod tests {
             InspectorTab::Segments,
             InspectorTab::Export,
             InspectorTab::Streams,
-            InspectorTab::Shortcuts,
         ] {
             assert!(!should_show_inspector_footer(
                 tab, &passive, false, false, false, false
@@ -23950,32 +23617,6 @@ mod tests {
             false,
             false
         ));
-    }
-
-    #[test]
-    fn shortcuts_fit_1280x800_and_scroll_to_last_row_at_compact_heights() {
-        for height in [640.0, 800.0, 1080.0] {
-            let body = height
-                - Theme::TITLEBAR_HEIGHT
-                - Theme::BOTTOM_DECK_HEIGHT
-                - Theme::INSPECTOR_NAV_HEIGHT;
-            let scroll_viewport = body - SHORTCUTS_FOOTER_HEIGHT;
-            if height >= 800.0 {
-                assert!(shortcuts_content_height_px() <= body - 8.0);
-                assert!(shortcuts_content_height_px() <= scroll_viewport);
-            } else {
-                assert!(shortcuts_content_height_px() > scroll_viewport);
-            }
-            let max = (shortcuts_content_height_px() - scroll_viewport).max(0.0);
-            let end = step_scroll_offset(0.0, max, -height * 2.0);
-            assert!(shortcuts_content_height_px() + end <= scroll_viewport);
-            assert_eq!(step_scroll_offset(end, max, height * 2.0), 0.0);
-        }
-
-        assert_eq!(step_scroll_offset(0.0, 146.0, -180.0), -146.0);
-        assert_eq!(step_scroll_offset(-100.0, 146.0, 180.0), 0.0);
-        assert_eq!(step_scroll_offset(-40.0, 146.0, -40.0), -80.0);
-        assert_eq!(step_scroll_offset(0.0, 0.0, -40.0), 0.0);
     }
 
     #[test]
@@ -26262,16 +25903,18 @@ mod tests {
         );
     }
 
-    fn test_editor(
+    pub(crate) fn test_editor(
         cx: &mut gpui::TestAppContext,
     ) -> (gpui::Entity<ShearApp>, &mut gpui::VisualTestContext) {
-        cx.update(Theme::install_default);
+        cx.update(|cx| Theme::dark().apply(cx));
         let bin = resolve_media_bin_dir().unwrap_or_default();
         if shear_media::has_ffmpeg_sdk() {
             shear_media::init_media_runtime(&bin).unwrap();
         }
         cx.add_window_view(|window, cx| {
-            let mut app = ShearApp::new(window, cx, &bin, None, vec![], UserPrefs::default());
+            let mut prefs = UserPrefs::default();
+            prefs.settings.theme = ThemeChoice::Dark;
+            let mut app = ShearApp::new(window, cx, &bin, None, vec![], prefs);
             let mut media = vfr_fixture();
             media.path = PathBuf::from("clip.mp4");
             let mut history = UndoStack::new(EditSnapshot::initial_for_media(&media.index), 128);
@@ -26299,7 +25942,7 @@ mod tests {
         })
     }
 
-    fn simulate_export(
+    pub(crate) fn simulate_export(
         app: &mut ShearApp,
         overwrite: bool,
     ) -> (Sender<ExportEvent>, Arc<AtomicBool>) {
@@ -30589,11 +30232,7 @@ mod tests {
             ["clip.mp4", long_name, wide_upper_name, cjk_name],
         );
         let sizes = [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))];
-        let tabs = [
-            InspectorTab::Segments,
-            InspectorTab::Streams,
-            InspectorTab::Shortcuts,
-        ];
+        let tabs = [InspectorTab::Segments, InspectorTab::Streams];
         let max_footer_text_w = inspector_footer_text_max_width(true);
 
         for (clip, expect_truncated) in [
@@ -34787,175 +34426,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn shortcuts_tab_fits_1280x800_pins_diagnostics_footer_and_keeps_focus_ring_inside(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let (app, cx) = test_editor(cx);
-        let font_sans = cx.read_global::<Theme, _>(|t, _| t.font_sans.clone());
-        let inset_ring = cx.read_global::<Theme, _>(|t, _| t.focus_ring_inset_shadows());
-        assert!(
-            !inset_ring.is_empty() && inset_ring.iter().all(|s| s.inset),
-            "shortcuts-scroll focus ring must be inset so it never clips 3px past the right window edge"
-        );
-
-        let media = vfr_fixture();
-        let duration_sec = media.index.duration.to_seconds();
-        let snap = EditSnapshot::initial_for_media(&media.index);
-        let version_label = cx.update(|window, cx| {
-            let theme = cx.global::<Theme>().clone();
-            let footer_row_w = px(INSPECTOR_CONTENT_W);
-            let diag_btn_w = px(16.0 + 2.0)
-                + px(f32::from(shape_line_width(
-                    window,
-                    &theme.font_sans,
-                    px(Theme::TEXT_XS),
-                    FontWeight::MEDIUM,
-                    "Save diagnostics",
-                ))
-                .ceil());
-            let version_max_w = (footer_row_w - diag_btn_w - px(8.0) - px(1.0)).max(px(48.0));
-            fit_shortcuts_version_to_width(window, &theme, version_max_w)
-        });
-        let version_sel: &'static str =
-            Box::leak(format!("shortcuts-version:{version_label}").into_boxed_str());
-
-        app.update(cx, |app, cx| {
-            app.current_path = Some(media.path.clone());
-            app.media = Some(Arc::new(media));
-            app.duration_sec = duration_sec;
-            app.undo_stack = Some(UndoStack::new(snap, 128));
-            app.status.line = format_idle_source_status(app.media.as_ref().unwrap());
-            app.status.is_error = false;
-            app.status.expires_at = None;
-            app.set_inspector_open(true);
-            app.inspector.select_tab(InspectorTab::Shortcuts);
-            cx.notify();
-        });
-
-        let sz_800 = size(px(1280.0), px(800.0));
-        cx.simulate_resize(sz_800);
-        cx.run_until_parked();
-
-        assert!(cx.debug_bounds("inspector-footer").is_none());
-        let max_y_800 = app.read_with(cx, |a, _| a.shortcuts_scroll.max_offset().y);
-        assert_eq!(
-            max_y_800,
-            px(0.0),
-            "1280x800 idle shortcuts must fit all 23 rows without vertical overflow"
-        );
-        let insp_800 = cx.debug_bounds("inspector-panel").unwrap();
-        let scroll_800 = cx.debug_bounds("shortcuts-scroll").unwrap();
-        let footer_800 = cx.debug_bounds("shortcuts-footer").unwrap();
-        let diag_btn_800 = cx.debug_bounds("save-diagnostics-btn").unwrap();
-        let ver_800 = cx.debug_bounds(version_sel).unwrap();
-        let first_row_800 = cx
-            .debug_bounds("shortcuts-row:Play / preview export")
-            .unwrap();
-        let last_row_800 = cx.debug_bounds("shortcuts-row:Open media").unwrap();
-
-        assert_contained_in(scroll_800, insp_800, "shortcuts-scroll", sz_800);
-        assert_contained_in(footer_800, insp_800, "shortcuts-footer", sz_800);
-        assert_contained_in(diag_btn_800, footer_800, "save-diagnostics-btn", sz_800);
-        assert_contained_in(ver_800, footer_800, "shortcuts-version", sz_800);
-        assert_contained_in(first_row_800, scroll_800, "first-shortcut-row", sz_800);
-        assert_contained_in(last_row_800, scroll_800, "last-shortcut-row", sz_800);
-        assert!(scroll_800.bottom() <= footer_800.top() + px(0.5));
-        assert!(ver_800.right() <= diag_btn_800.left() && !ver_800.intersects(&diag_btn_800));
-        assert!(scroll_800.right() <= sz_800.width + px(0.5));
-        let ver_w = shape_text_width(
-            cx,
-            &version_label,
-            &font_sans,
-            px(Theme::TEXT_XS),
-            FontWeight::NORMAL,
-        );
-        assert!(
-            ver_w <= ver_800.size.width + px(0.5),
-            "version {version_label:?} shaped {ver_w:?} > drawn {:?} (footer={footer_800:?}, btn={diag_btn_800:?})",
-            ver_800.size.width
-        );
-
-        let sz_640 = size(px(960.0), px(640.0));
-        cx.simulate_resize(sz_640);
-        cx.run_until_parked();
-
-        let max_y_640 = app.read_with(cx, |a, _| a.shortcuts_scroll.max_offset().y);
-        assert!(
-            max_y_640 > px(0.0),
-            "960x640 shortcuts must scroll to reach all 23 rows"
-        );
-        let insp_640 = cx.debug_bounds("inspector-panel").unwrap();
-        let scroll_640 = cx.debug_bounds("shortcuts-scroll").unwrap();
-        let footer_640 = cx.debug_bounds("shortcuts-footer").unwrap();
-        let diag_btn_640 = cx.debug_bounds("save-diagnostics-btn").unwrap();
-        assert_contained_in(footer_640, insp_640, "shortcuts-footer", sz_640);
-        assert_contained_in(diag_btn_640, footer_640, "save-diagnostics-btn", sz_640);
-        assert!(scroll_640.right() <= sz_640.width + px(0.5));
-
-        let help_focus = app.read_with(cx, |a, _| a.help_scroll_focus.clone());
-        cx.update(|window, cx| {
-            window.focus(&help_focus, cx);
-        });
-        cx.run_until_parked();
-        cx.simulate_keystrokes("end");
-        cx.run_until_parked();
-
-        let scrolled_y = app.read_with(cx, |a, _| a.shortcuts_scroll.offset().y);
-        assert!((f32::from(scrolled_y) + f32::from(max_y_640)).abs() <= 1.0);
-        let last_row_640 = cx.debug_bounds("shortcuts-row:Open media").unwrap();
-        let footer_640_after = cx.debug_bounds("shortcuts-footer").unwrap();
-        assert_contained_in(
-            last_row_640,
-            scroll_640,
-            "last-shortcut-row-scrolled",
-            sz_640,
-        );
-        assert_eq!(footer_640_after, footer_640);
-
-        cx.simulate_keystrokes("home");
-        cx.run_until_parked();
-        assert_eq!(
-            app.read_with(cx, |a, _| a.shortcuts_scroll.offset().y),
-            px(0.0)
-        );
-
-        app.update(cx, |app, cx| {
-            app.set_persistent_status("Saved shear-diagnostics.txt", false);
-            cx.notify();
-        });
-        for sz in [sz_640, sz_800] {
-            cx.simulate_resize(sz);
-            cx.run_until_parked();
-            let insp = cx.debug_bounds("inspector-panel").unwrap();
-            let scroll = cx.debug_bounds("shortcuts-scroll").unwrap();
-            let footer = cx.debug_bounds("shortcuts-footer").unwrap();
-            let diag_btn = cx.debug_bounds("save-diagnostics-btn").unwrap();
-            let insp_footer = cx.debug_bounds("inspector-footer").unwrap();
-
-            assert_contained_in(footer, insp, "shortcuts-footer-with-status", sz);
-            assert_contained_in(diag_btn, footer, "save-diagnostics-btn-with-status", sz);
-            assert_contained_in(insp_footer, insp, "inspector-footer", sz);
-            assert!(scroll.bottom() <= footer.top() + px(0.5));
-            assert!(footer.bottom() <= insp_footer.top() + px(0.5));
-
-            let max_y = app.read_with(cx, |a, _| a.shortcuts_scroll.max_offset().y);
-            assert!(max_y > px(0.0));
-            app.update(cx, |a, cx| {
-                a.shortcuts_scroll.set_offset(point(px(0.0), -max_y));
-                cx.notify();
-            });
-            cx.run_until_parked();
-            let last_row = cx.debug_bounds("shortcuts-row:Open media").unwrap();
-            assert_contained_in(last_row, scroll, "last-shortcut-row-with-status", sz);
-            app.update(cx, |a, cx| {
-                a.shortcuts_scroll.set_offset(point(px(0.0), px(0.0)));
-                cx.notify();
-            });
-            cx.run_until_parked();
-        }
-    }
-
-    #[gpui::test]
     fn bottom_deck_row3a_has_zero_overlap_and_zero_clipping_across_widths_and_states(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -36988,9 +36458,9 @@ mod tests {
 
         // Seeks: the same jumps the deck's buttons make.
         app.update(cx, |a, _| a.seek_to_seconds(6.0));
-        click(&mut bar, "player-bar-back-5s");
+        click(&mut bar, "player-bar-jump-back");
         assert!((app.read_with(&bar, |a, _| a.playhead_sec) - 1.0).abs() < 1e-6);
-        click(&mut bar, "player-bar-fwd-5s");
+        click(&mut bar, "player-bar-jump-forward");
         assert!((app.read_with(&bar, |a, _| a.playhead_sec) - 6.0).abs() < 1e-6);
         let expected_next = app.update(cx, |a, _| {
             a.jump_to_adjacent_nav(true);

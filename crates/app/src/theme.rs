@@ -1,9 +1,12 @@
 use std::borrow::Cow;
 
 use gpui::{
-    App, BoxShadow, Global, Hsla, SharedString, SpringConfig, WindowBackgroundAppearance, hsla, px,
-    rgb,
+    App, BoxShadow, Global, Hsla, SharedString, SpringConfig, WindowAppearance,
+    WindowBackgroundAppearance, hsla, px, rgb,
 };
+use shear_win_platform::context_menu::set_menu_theme;
+
+use crate::prefs::ThemeChoice;
 
 static FONT_GEIST: &[u8] = include_bytes!("../assets/fonts/Geist.ttf");
 static FONT_GEIST_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
@@ -24,6 +27,7 @@ pub fn register_fonts(cx: &App) {
 
 #[derive(Clone, Debug)]
 pub struct Theme {
+    pub is_dark: bool,
     pub font_sans: SharedString,
     pub font_mono: SharedString,
 
@@ -36,13 +40,22 @@ pub struct Theme {
     // Interactive washes & hairlines
     pub element_hover: Hsla,
     pub element_active: Hsla,
+    pub card_hover: Hsla,
+    pub quiet_card_hover: Hsla,
     pub border_faint: Hsla,
     pub border: Hsla,
     pub border_strong: Hsla,
     pub ring: Hsla,
     pub control_outline: Hsla,
     pub track: Hsla,
+
     pub wave_center: Hsla,
+    pub waveform_active: Hsla,
+    pub waveform_idle: Hsla,
+    pub waveform_peak_active: Hsla,
+    pub waveform_peak_idle: Hsla,
+    pub trim_wash: Hsla,
+    pub discard_mask: Hsla,
 
     // Text hierarchy
     pub text: Hsla,
@@ -72,6 +85,8 @@ pub struct Theme {
     pub on_danger: Hsla,
     pub warning: Hsla,
     pub warning_muted: Hsla,
+    pub warning_outline: Hsla,
+    pub warning_outline_hover: Hsla,
     pub success: Hsla,
     pub success_muted: Hsla,
     pub marker_pin: Hsla,
@@ -135,34 +150,58 @@ impl Theme {
         cx.global::<Self>()
     }
 
-    pub fn install_default(cx: &mut App) {
-        cx.set_global(Self::dark());
+    #[must_use]
+    pub fn resolve(choice: ThemeChoice, system: WindowAppearance) -> Self {
+        let dark = match choice {
+            ThemeChoice::System => matches!(
+                system,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            ),
+            ThemeChoice::Light => false,
+            ThemeChoice::Dark => true,
+        };
+        if dark { Self::dark() } else { Self::light() }
+    }
+
+    pub fn apply(self, cx: &mut App) {
+        set_menu_theme(self.is_dark);
+        cx.set_global(self);
+        cx.refresh_windows();
     }
 
     #[must_use]
     pub fn ink(&self, alpha: f32) -> Hsla {
-        hsla(0.0, 0.0, 1.0, alpha)
+        hsla(0.0, 0.0, if self.is_dark { 1.0 } else { 0.0 }, alpha)
     }
 
     #[must_use]
-    pub fn scrim(&self, alpha: f32) -> Hsla {
-        hsla(0.0, 0.0, 0.0, alpha)
+    pub fn shade(&self, alpha_on_dark: f32) -> Hsla {
+        let strength = if self.is_dark { 1.0 } else { 0.3 };
+        hsla(0.0, 0.0, 0.0, alpha_on_dark * strength)
     }
 
     #[must_use]
     pub fn window_background_appearance(&self) -> WindowBackgroundAppearance {
         // Opaque preserves DirectWrite ClearType subpixel rendering on Windows 11 and avoids
-        // occluded DWM backdrop composition cost behind dark obsidian chrome.
+        // occluded DWM backdrop composition cost behind the chrome.
         WindowBackgroundAppearance::Opaque
     }
 
     #[must_use]
+    pub fn over_video() -> Self {
+        Self::dark()
+    }
+
+    #[must_use]
     pub fn dark() -> Self {
+        let bg = rgb_hsla(0x0C0C0E);
+        let warning = rgb_hsla(0xF59E0B);
         Self {
+            is_dark: true,
             font_sans: "Geist".into(),
             font_mono: "Geist Mono".into(),
 
-            bg: rgb_hsla(0x0C0C0E),
+            bg,
             surface: rgb_hsla(0x131315),
             surface_card: rgb_hsla(0x1C1C1F),
             surface_raised: rgb_hsla(0x2F3035),
@@ -170,13 +209,22 @@ impl Theme {
 
             element_hover: hsla(0.0, 0.0, 1.0, 0.075),
             element_active: hsla(0.0, 0.0, 1.0, 0.13),
+            card_hover: rgb_hsla(0x2F3035),
+            quiet_card_hover: rgb_hsla(0x1C1C1F).opacity(0.85),
             border_faint: hsla(0.0, 0.0, 1.0, 0.07),
             border: hsla(0.0, 0.0, 1.0, 0.11),
             border_strong: hsla(0.0, 0.0, 1.0, 0.18),
             ring: hsla(0.0, 0.0, 1.0, 0.42),
             control_outline: rgb_hsla(0x878791),
             track: rgb_hsla(0x6C6C75),
+
             wave_center: rgb_hsla(0xC1C1CA),
+            waveform_active: rgb_hsla(0xADADB6),
+            waveform_idle: rgb_hsla(0x75757F),
+            waveform_peak_active: bg.blend(hsla(0.0, 0.0, 1.0, 0.49)),
+            waveform_peak_idle: bg.blend(hsla(0.0, 0.0, 1.0, 0.40)),
+            trim_wash: hsla(0.0, 0.0, 1.0, 0.08),
+            discard_mask: hsla(0.0, 0.0, 0.0, 0.77),
 
             text: rgb_hsla(0xF4F4F6),
             text_muted: rgb_hsla(0xB2B2BA),
@@ -201,8 +249,10 @@ impl Theme {
             danger_strong_active: rgb_hsla(0x991B1B),
             danger_muted: rgb_hsla(0xFCA5A5),
             on_danger: rgb_hsla(0xFFFFFF),
-            warning: rgb_hsla(0xF59E0B),
+            warning,
             warning_muted: rgb_hsla(0xFCD34D),
+            warning_outline: warning.opacity(0.52),
+            warning_outline_hover: warning.opacity(0.68),
             success: rgb_hsla(0x34D399),
             success_muted: rgb_hsla(0x6EE7B7),
             marker_pin: rgb_hsla(0x2DD4BF),
@@ -225,33 +275,115 @@ impl Theme {
     }
 
     #[must_use]
+    pub fn light() -> Self {
+        let bg = rgb_hsla(0xF1F1F4);
+        let warning = rgb_hsla(0xB45309);
+        Self {
+            is_dark: false,
+            font_sans: "Geist".into(),
+            font_mono: "Geist Mono".into(),
+
+            bg,
+            surface: rgb_hsla(0xFAFAFB),
+            surface_card: rgb_hsla(0xFFFFFF),
+            surface_raised: rgb_hsla(0xFFFFFF),
+            input_bg: rgb_hsla(0xE9E9ED),
+
+            element_hover: hsla(0.0, 0.0, 0.0, 0.055),
+            element_active: hsla(0.0, 0.0, 0.0, 0.095),
+            card_hover: rgb_hsla(0xEFEFF2),
+            quiet_card_hover: hsla(0.0, 0.0, 0.0, 0.035),
+            border_faint: hsla(0.0, 0.0, 0.0, 0.08),
+            border: hsla(0.0, 0.0, 0.0, 0.14),
+            border_strong: hsla(0.0, 0.0, 0.0, 0.24),
+            ring: hsla(0.0, 0.0, 0.0, 0.46),
+            control_outline: rgb_hsla(0x76767F),
+            track: rgb_hsla(0x82828D),
+
+            wave_center: rgb_hsla(0x3A3A43),
+            waveform_active: rgb_hsla(0x3F3F49),
+            waveform_idle: rgb_hsla(0x63636E),
+            waveform_peak_active: bg.blend(hsla(0.0, 0.0, 0.0, 0.58)),
+            waveform_peak_idle: bg.blend(hsla(0.0, 0.0, 0.0, 0.49)),
+            trim_wash: hsla(0.0, 0.0, 0.0, 0.06),
+            discard_mask: bg.opacity(0.80),
+
+            text: rgb_hsla(0x18181B),
+            text_muted: rgb_hsla(0x4A4A55),
+            text_faint: rgb_hsla(0x5F5F6B),
+
+            solid: rgb_hsla(0x263144),
+            solid_hover: rgb_hsla(0x313F57),
+            solid_active: rgb_hsla(0x1E2736),
+            solid_border: rgb_hsla(0x5A729A),
+            on_solid: rgb_hsla(0xF2F5FA),
+            accent_strong: rgb_hsla(0x1F2937),
+
+            switch_on: rgb_hsla(0x27272A),
+            switch_on_hover: rgb_hsla(0x3F3F46),
+            switch_on_active: rgb_hsla(0x18181B),
+            switch_knob_on: rgb_hsla(0xFFFFFF),
+            switch_knob_off: rgb_hsla(0x6B6B76),
+
+            danger: rgb_hsla(0xDC2626),
+            danger_strong: rgb_hsla(0xDC2626),
+            danger_strong_hover: rgb_hsla(0xB91C1C),
+            danger_strong_active: rgb_hsla(0x991B1B),
+            danger_muted: rgb_hsla(0xB91C1C),
+            on_danger: rgb_hsla(0xFFFFFF),
+            warning,
+            warning_muted: rgb_hsla(0x92400E),
+            warning_outline: warning.opacity(0.75),
+            warning_outline_hover: warning.opacity(0.90),
+            success: rgb_hsla(0x047857),
+            success_muted: rgb_hsla(0x065F46),
+            marker_pin: rgb_hsla(0x115E59),
+            pin_bright: rgb_hsla(0x134E4A),
+            pin_drag_bg: rgb_hsla(0xD5F5F0),
+            snap_active: rgb_hsla(0x075985),
+            keyframe: rgb_hsla(0x7C3AED),
+
+            overview_bg: rgb_hsla(0xF6F6F8),
+            scrollbar_thumb: rgb_hsla(0x7A7A85),
+            handle_active: rgb_hsla(0x2B2B31),
+            handle_hover: rgb_hsla(0x09090B),
+            handle_inactive: rgb_hsla(0x6B6B76),
+            handle_inactive_hover: rgb_hsla(0x4F4F5A),
+            grip_recess: rgb_hsla(0xFAFAFB),
+            chip_bg: rgb_hsla(0xFFFFFF).opacity(0.88),
+            win_close_hover: rgb_hsla(0xC42B1C),
+            win_close_active: rgb_hsla(0xB3261E),
+        }
+    }
+
+    #[must_use]
     pub const fn spring_snappy() -> SpringConfig {
         SpringConfig::new(420.0, 34.0, 1.0)
     }
 
     #[must_use]
     pub fn shadow_elevated(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow::new(px(0.0), px(2.0), self.scrim(0.32)).blur_radius(px(6.0))]
+        vec![BoxShadow::new(px(0.0), px(2.0), self.shade(0.32)).blur_radius(px(6.0))]
     }
 
     #[must_use]
     pub fn shadow_floating(&self) -> Vec<BoxShadow> {
         vec![
-            BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.58)).blur_radius(px(18.0)),
-            BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.42)).blur_radius(px(4.0)),
+            BoxShadow::new(px(0.0), px(6.0), self.shade(0.58)).blur_radius(px(18.0)),
+            BoxShadow::new(px(0.0), px(1.0), self.shade(0.42)).blur_radius(px(4.0)),
         ]
     }
 
     #[must_use]
     pub fn shadow_knob(&self) -> Vec<BoxShadow> {
-        vec![BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.55)).blur_radius(px(3.0))]
+        vec![BoxShadow::new(px(0.0), px(1.0), self.shade(0.55)).blur_radius(px(3.0))]
     }
 
     #[must_use]
     pub fn shadow_thumb_hover(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow::new(px(0.0), px(0.0), self.ink(0.24)).spread_radius(px(2.0)),
-            BoxShadow::new(px(0.0), px(1.0), hsla(0.0, 0.0, 0.0, 0.60)).blur_radius(px(4.0)),
+            BoxShadow::new(px(0.0), px(1.0), self.shade(0.60)).blur_radius(px(4.0)),
         ]
     }
 
@@ -261,7 +393,7 @@ impl Theme {
     #[must_use]
     pub fn focus_ring_shadows(&self) -> Vec<BoxShadow> {
         vec![
-            BoxShadow::new(px(0.0), px(0.0), hsla(0.0, 0.0, 1.0, 0.88)).spread_radius(px(3.0)),
+            BoxShadow::new(px(0.0), px(0.0), self.ink(0.88)).spread_radius(px(3.0)),
             BoxShadow::new(px(0.0), px(0.0), self.surface).spread_radius(px(1.0)),
         ]
     }
@@ -269,33 +401,13 @@ impl Theme {
     #[must_use]
     pub fn focus_ring_inset_shadows(&self) -> Vec<BoxShadow> {
         vec![
-            BoxShadow::new(px(0.0), px(0.0), hsla(0.0, 0.0, 1.0, 0.88))
+            BoxShadow::new(px(0.0), px(0.0), self.ink(0.88))
                 .spread_radius(px(3.0))
                 .inset(),
             BoxShadow::new(px(0.0), px(0.0), self.surface)
                 .spread_radius(px(1.0))
                 .inset(),
         ]
-    }
-
-    #[must_use]
-    pub fn waveform_active(&self) -> Hsla {
-        rgb_hsla(0xADADB6)
-    }
-
-    #[must_use]
-    pub fn waveform_idle(&self) -> Hsla {
-        rgb_hsla(0x75757F)
-    }
-
-    #[must_use]
-    pub fn trim_wash(&self) -> Hsla {
-        self.ink(0.08)
-    }
-
-    #[must_use]
-    pub fn discard_mask(&self) -> Hsla {
-        hsla(0.0, 0.0, 0.0, 0.77)
     }
 }
 
@@ -328,192 +440,249 @@ mod tests {
 
     #[test]
     fn composited_inspector_and_timeline_controls_meet_contrast_floors() {
-        let t = Theme::dark();
-        let timeline = crate::timeline::TimelinePalette::from_theme(&t);
-        let pressed = t.surface_card.blend(t.element_active);
-        for (fg, bg, floor) in [
-            (t.text_faint, t.surface_raised, 4.9),
-            (t.text_muted, pressed, 5.3),
-            (t.scrollbar_thumb, t.surface, 4.0),
-            (t.text_muted, t.surface, 5.0),
-            (timeline.handle_inactive, timeline.bg, 3.7),
-            (timeline.handle_inactive, t.surface_card, 3.7),
-            (timeline.grip_recess, timeline.handle_inactive, 4.3),
-            (timeline.grip_recess, timeline.handle_inactive_hover, 3.0),
-            (t.on_danger, t.danger_strong, 4.5),
-            (t.on_danger, t.danger_strong_hover, 4.5),
-            (t.on_danger, t.danger_strong_active, 4.5),
-        ] {
-            let ratio = contrast(bg.blend(fg), bg);
-            assert!(ratio >= floor, "{fg:?} on {bg:?}: {ratio:.3} < {floor}");
+        for t in [Theme::dark(), Theme::light()] {
+            let timeline = crate::timeline::TimelinePalette::from_theme(&t);
+            let pressed = t.surface_card.blend(t.element_active);
+            for (fg, bg, floor) in [
+                (t.text_faint, t.surface_raised, 4.9),
+                (t.text_muted, pressed, 5.3),
+                (t.scrollbar_thumb, t.surface, 4.0),
+                (t.text_muted, t.surface, 5.0),
+                (timeline.handle_inactive, timeline.bg, 3.7),
+                (timeline.handle_inactive, t.surface_card, 3.7),
+                (timeline.grip_recess, timeline.handle_inactive, 4.3),
+                (timeline.grip_recess, timeline.handle_inactive_hover, 3.0),
+                (t.on_danger, t.danger_strong, 4.5),
+                (t.on_danger, t.danger_strong_hover, 4.5),
+                (t.on_danger, t.danger_strong_active, 4.5),
+            ] {
+                let ratio = contrast(bg.blend(fg), bg);
+                assert!(ratio >= floor, "{fg:?} on {bg:?}: {ratio:.3} < {floor}");
+            }
         }
     }
 
     #[test]
     fn non_text_boundaries_meet_wcag_1_4_11() {
-        let t = Theme::dark();
-        let align_fill = t.surface.blend(t.warning.opacity(0.14));
-        for (name, edge, against) in [
-            ("progress track on card", t.track, t.surface_card),
-            ("progress track on surface", t.track, t.surface),
-            ("solid border on surface", t.solid_border, t.surface),
-            ("solid border on bg", t.solid_border, t.bg),
-            ("solid border on card", t.solid_border, t.surface_card),
-            (
-                "align border on surface",
-                align_fill.blend(t.warning.opacity(0.52)),
-                t.surface,
-            ),
-        ] {
-            let ratio = contrast(against.blend(edge), against);
-            assert!(ratio >= 3.0, "{name}: {ratio:.3} < 3.0");
+        for t in [Theme::dark(), Theme::light()] {
+            let align_fill = t.surface.blend(t.warning.opacity(0.14));
+            for (name, edge, against) in [
+                ("progress track on card", t.track, t.surface_card),
+                ("progress track on surface", t.track, t.surface),
+                ("solid border on surface", t.solid_border, t.surface),
+                ("solid border on bg", t.solid_border, t.bg),
+                ("solid border on card", t.solid_border, t.surface_card),
+                (
+                    "align border on surface",
+                    align_fill.blend(t.warning_outline),
+                    t.surface,
+                ),
+            ] {
+                let ratio = contrast(against.blend(edge), against);
+                assert!(ratio >= 3.0, "{name}: {ratio:.3} < 3.0");
+            }
+            assert!(rel_lum(t.solid) <= 0.10, "solid fill must stay dark");
         }
-        assert!(rel_lum(t.solid) <= 0.10, "solid fill must stay dark");
     }
 
     #[test]
     fn timeline_marks_survive_lane_washes_and_selection() {
-        let t = Theme::dark();
-        let p = crate::timeline::TimelinePalette::from_theme(&t);
-        for wash in [t.ink(0.0), p.trim_inactive, p.trim_wash] {
-            let lane = p.bg.blend(wash);
-            for (peak, rms, center) in [
-                (
-                    p.waveform_peak_idle,
-                    p.waveform_rms_idle,
-                    p.wave_center_idle,
-                ),
-                (
-                    p.waveform_peak_active,
-                    p.waveform_rms_active,
-                    p.wave_center_active,
-                ),
-            ] {
-                let baseline = p.bg.blend(center);
-                let envelope = p.bg.blend(peak);
-                let body = envelope.blend(rms);
-                assert_eq!(
-                    baseline.blend(peak),
-                    envelope,
-                    "zero line visible through peaks"
-                );
-                assert_eq!(
-                    baseline.blend(peak).blend(rms),
-                    body,
-                    "zero line visible through RMS"
-                );
-                for color in [baseline, envelope, body] {
-                    let ratio = contrast(color.blend(wash), lane);
-                    assert!(ratio >= 3.4, "waveform {color:?} on {lane:?}: {ratio:.3}");
+        for t in [Theme::dark(), Theme::light()] {
+            let p = crate::timeline::TimelinePalette::from_theme(&t);
+            for wash in [t.ink(0.0), p.trim_inactive, p.trim_wash] {
+                let lane = p.bg.blend(wash);
+                for (peak, rms, center) in [
+                    (
+                        p.waveform_peak_idle,
+                        p.waveform_rms_idle,
+                        p.wave_center_idle,
+                    ),
+                    (
+                        p.waveform_peak_active,
+                        p.waveform_rms_active,
+                        p.wave_center_active,
+                    ),
+                ] {
+                    let baseline = p.bg.blend(center);
+                    let envelope = p.bg.blend(peak);
+                    let body = envelope.blend(rms);
+                    assert_eq!(
+                        baseline.blend(peak),
+                        envelope,
+                        "zero line visible through peaks"
+                    );
+                    assert_eq!(
+                        baseline.blend(peak).blend(rms),
+                        body,
+                        "zero line visible through RMS"
+                    );
+                    for color in [baseline, envelope, body] {
+                        let ratio = contrast(color.blend(wash), lane);
+                        assert!(ratio >= 3.4, "waveform {color:?} on {lane:?}: {ratio:.3}");
+                    }
                 }
             }
-        }
-        assert!(rel_lum(p.waveform_rms_active) > rel_lum(p.waveform_rms_idle));
-        let ruler = t.bg.blend(t.surface_card.opacity(0.65));
-        for tick in [
-            p.ruler_minor,
-            p.ruler_major,
-            p.ruler_keyframe_idr,
-            p.ruler_keyframe_open_gop,
-        ] {
-            assert!(contrast(ruler.blend(tick), ruler) >= 3.4);
-        }
-        for (fg, bg) in [
-            (p.overview_rail, p.overview_bg),
-            (p.overview_segment, p.overview_rail),
-            (p.overview_segment_zoomed, p.overview_rail),
-            (
-                p.overview_lens_border,
-                p.overview_bg
-                    .blend(p.overview_lens_backing)
-                    .blend(p.overview_lens_bg),
-            ),
-            (
-                p.overview_lens_border_hot,
-                p.overview_bg
-                    .blend(p.overview_lens_backing)
-                    .blend(p.overview_lens_hot),
-            ),
-            (p.accent_strong, p.overview_segment.blend(p.marker_outline)),
-            (p.handle_inactive, p.bg.blend(p.trim_inactive)),
-            (p.ghost_playhead, t.handle_hover.blend(p.marker_outline)),
-            (p.marker_pin, t.handle_hover.blend(p.marker_outline)),
-            (p.snap_active, t.handle_hover.blend(p.marker_outline)),
-            (t.text, t.handle_hover.blend(p.playhead_halo)),
-        ] {
-            assert!(contrast(bg.blend(fg), bg) >= 3.4, "{fg:?} on {bg:?}");
+            assert!(
+                contrast(p.waveform_rms_active, p.bg) > contrast(p.waveform_rms_idle, p.bg),
+                "the active clip's wave stands out more"
+            );
+            let ruler = t.bg.blend(t.surface_card.opacity(0.65));
+            for tick in [
+                p.ruler_minor,
+                p.ruler_major,
+                p.ruler_keyframe_idr,
+                p.ruler_keyframe_open_gop,
+            ] {
+                assert!(contrast(ruler.blend(tick), ruler) >= 3.4);
+            }
+            for (fg, bg) in [
+                (p.overview_rail, p.overview_bg),
+                (p.overview_segment, p.overview_rail),
+                (p.overview_segment_zoomed, p.overview_rail),
+                (
+                    p.overview_lens_border,
+                    p.overview_bg
+                        .blend(p.overview_lens_backing)
+                        .blend(p.overview_lens_bg),
+                ),
+                (
+                    p.overview_lens_border_hot,
+                    p.overview_bg
+                        .blend(p.overview_lens_backing)
+                        .blend(p.overview_lens_hot),
+                ),
+                (p.accent_strong, p.overview_segment.blend(p.marker_outline)),
+                (p.handle_inactive, p.bg.blend(p.trim_inactive)),
+                (p.ghost_playhead, t.handle_hover.blend(p.marker_outline)),
+                (p.marker_pin, t.handle_hover.blend(p.marker_outline)),
+                (p.snap_active, t.handle_hover.blend(p.marker_outline)),
+                (t.text, t.handle_hover.blend(p.playhead_halo)),
+            ] {
+                assert!(contrast(bg.blend(fg), bg) >= 3.4, "{fg:?} on {bg:?}");
+            }
         }
     }
 
     #[test]
     fn keyframe_dots_selected_segments_and_slider_have_distinct_edges() {
-        let t = Theme::dark();
-        for row in [
-            t.surface,
-            t.surface.blend(t.element_hover),
-            t.surface.blend(t.element_active),
-        ] {
-            assert!(contrast(t.control_outline, row) >= 3.4);
-            assert!(contrast(t.text_muted, row) >= 4.5);
+        for t in [Theme::dark(), Theme::light()] {
+            for row in [
+                t.surface,
+                t.surface.blend(t.element_hover),
+                t.surface.blend(t.element_active),
+            ] {
+                assert!(contrast(t.control_outline, row) >= 3.4);
+                assert!(contrast(t.text_muted, row) >= 4.5);
+            }
+            for surface in [
+                t.surface_raised,
+                t.input_bg,
+                t.surface_card.blend(t.element_active),
+            ] {
+                assert!(contrast(t.control_outline, surface) >= 3.0);
+            }
+            assert!(contrast(t.track, t.surface) >= 3.4);
+            assert!(contrast(t.accent_strong, t.track) >= 3.0);
+            assert!(rel_lum(t.solid) <= 0.10);
         }
-        for surface in [
-            t.surface_raised,
-            t.input_bg,
-            t.surface_card.blend(t.element_active),
-        ] {
-            assert!(contrast(t.control_outline, surface) >= 3.0);
-        }
-        assert!(contrast(t.track, t.surface) >= 3.4);
-        assert!(contrast(t.accent_strong, t.track) >= 3.0);
-        assert!(rel_lum(t.solid) <= 0.10);
     }
 
     #[test]
     fn faint_and_selected_metadata_meet_aa_on_raised_rows() {
-        let t = Theme::dark();
-        assert!(contrast(t.text_faint, t.surface_raised) >= 4.5);
-        assert!(contrast(t.text_muted, t.surface_raised) >= 4.5);
+        for t in [Theme::dark(), Theme::light()] {
+            assert!(contrast(t.text_faint, t.surface_raised) >= 4.5);
+            assert!(contrast(t.text_muted, t.surface_raised) >= 4.5);
+        }
     }
 
     #[test]
-    fn dark_theme_passes_wcag_aa_contrast() {
-        let t = Theme::dark();
-        assert!(contrast(t.text, t.surface) >= 7.0);
-        assert!(contrast(t.text_muted, t.surface) >= 4.5);
-        assert!(contrast(t.text_faint, t.surface) >= 4.5);
-        assert!(contrast(t.text_faint, t.surface_card) >= 4.5);
-        assert!(contrast(t.on_solid, t.solid) >= 7.0);
-        assert!(contrast(t.on_solid, t.solid_hover) >= 7.0);
-        assert!(contrast(t.on_solid, t.solid_active) >= 7.0);
-        assert!(rel_lum(t.solid) <= 0.12);
-        assert!(contrast(t.accent_strong, t.surface) >= 7.0);
-        assert!(contrast(t.snap_active, t.surface) >= 7.0);
-        assert!(contrast(t.marker_pin, t.surface) >= 7.0);
-        assert!(contrast(t.switch_on, t.input_bg) >= 4.5);
-        assert!(contrast(t.switch_knob_on, t.switch_on) >= 3.0);
-        assert!(contrast(t.switch_knob_off, t.input_bg) >= 3.0);
-        // Monochrome switch: light active track with dark cutout knob.
-        assert!(rel_lum(t.switch_knob_on) < rel_lum(t.switch_on));
-        assert!(contrast(t.on_danger, t.danger_strong) >= 4.5);
-        assert!(contrast(t.on_danger, t.danger_strong_hover) >= 5.5);
-        assert!(contrast(t.on_danger, t.danger_strong_active) >= 4.5);
-        assert_ne!(t.marker_pin, t.warning);
-        assert_eq!(
-            t.window_background_appearance(),
-            WindowBackgroundAppearance::Opaque
-        );
-        assert!(t.ring.a > 0.25);
-        let focus = t.focus_ring_shadows();
-        assert_eq!(focus.len(), 2);
-        assert_eq!(focus[0].spread_radius, px(3.0));
-        assert_eq!(focus[1].spread_radius, px(1.0));
-        assert_eq!(focus[1].color, t.surface);
-        let inset_focus = t.focus_ring_inset_shadows();
-        assert_eq!(inset_focus.len(), 2);
-        assert!(inset_focus.iter().all(|s| s.inset));
-        assert_eq!(inset_focus[0].spread_radius, px(3.0));
-        assert_eq!(inset_focus[1].spread_radius, px(1.0));
-        assert_eq!(inset_focus[1].color, t.surface);
+    fn states_drawn_with_ink_shadow_or_a_tint_show_in_both_themes() {
+        for t in [Theme::dark(), Theme::light()] {
+            for (state, rest) in [
+                (t.surface.blend(t.element_hover), t.surface),
+                (t.surface_raised, t.input_bg),
+                (t.card_hover, t.surface_card),
+            ] {
+                let ratio = contrast(state, rest);
+                assert!(ratio >= 1.1, "{state:?} on {rest:?}: {ratio:.3}");
+            }
+            for surface in [t.surface, t.bg, t.surface_card] {
+                let halo = t.focus_ring_shadows()[0].color;
+                assert!(contrast(surface.blend(halo), surface) >= 7.0);
+                assert!(contrast(surface.blend(t.ring), surface) >= 3.0);
+            }
+            for (text, tint) in [
+                (t.danger_muted, t.danger.opacity(0.11)),
+                (t.warning_muted, t.warning.opacity(0.28)),
+                (t.success_muted, t.success.opacity(0.15)),
+                (t.pin_bright, t.pin_drag_bg),
+            ] {
+                let fill = t.surface.blend(tint);
+                assert!(contrast(text, fill) >= 4.5, "{text:?} on {fill:?}");
+            }
+            for footage in [Theme::dark().bg, Theme::light().surface_card] {
+                let chip = footage.blend(t.chip_bg);
+                for text in [t.text, t.text_muted, t.warning_muted] {
+                    let ratio = contrast(text, chip);
+                    assert!(ratio >= 4.5, "{text:?} on {chip:?}: {ratio:.3}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_follows_windows_and_the_other_choices_ignore_it() {
+        for (choice, on_light, on_dark) in [
+            (ThemeChoice::System, false, true),
+            (ThemeChoice::Light, false, false),
+            (ThemeChoice::Dark, true, true),
+        ] {
+            let is_dark = |system| Theme::resolve(choice, system).is_dark;
+            assert_eq!(is_dark(WindowAppearance::Light), on_light, "{choice:?}");
+            assert_eq!(is_dark(WindowAppearance::Dark), on_dark, "{choice:?}");
+        }
+    }
+
+    #[test]
+    fn themes_pass_wcag_aa_contrast() {
+        for t in [Theme::dark(), Theme::light()] {
+            assert!(contrast(t.text, t.surface) >= 7.0);
+            assert!(contrast(t.text_muted, t.surface) >= 4.5);
+            assert!(contrast(t.text_faint, t.surface) >= 4.5);
+            assert!(contrast(t.text_faint, t.surface_card) >= 4.5);
+            assert!(contrast(t.on_solid, t.solid) >= 7.0);
+            assert!(contrast(t.on_solid, t.solid_hover) >= 7.0);
+            assert!(contrast(t.on_solid, t.solid_active) >= 7.0);
+            assert!(rel_lum(t.solid) <= 0.12);
+            assert!(contrast(t.accent_strong, t.surface) >= 7.0);
+            assert!(contrast(t.snap_active, t.surface) >= 7.0);
+            assert!(contrast(t.marker_pin, t.surface) >= 7.0);
+            assert!(contrast(t.switch_on, t.input_bg) >= 4.5);
+            assert!(contrast(t.switch_knob_on, t.switch_on) >= 3.0);
+            assert!(contrast(t.switch_knob_off, t.input_bg) >= 3.0);
+            assert_eq!(rel_lum(t.switch_knob_on) < rel_lum(t.switch_on), t.is_dark);
+            assert_eq!(rel_lum(t.text) > rel_lum(t.surface), t.is_dark);
+            assert!(contrast(t.on_danger, t.danger_strong) >= 4.5);
+            assert!(contrast(t.on_danger, t.danger_strong_hover) >= 5.5);
+            assert!(contrast(t.on_danger, t.danger_strong_active) >= 4.5);
+            assert_ne!(t.marker_pin, t.warning);
+            assert_eq!(
+                t.window_background_appearance(),
+                WindowBackgroundAppearance::Opaque
+            );
+            assert!(t.ring.a > 0.25);
+            let focus = t.focus_ring_shadows();
+            assert_eq!(focus.len(), 2);
+            assert_eq!(focus[0].spread_radius, px(3.0));
+            assert_eq!(focus[1].spread_radius, px(1.0));
+            assert_eq!(focus[1].color, t.surface);
+            let inset_focus = t.focus_ring_inset_shadows();
+            assert_eq!(inset_focus.len(), 2);
+            assert!(inset_focus.iter().all(|s| s.inset));
+            assert_eq!(inset_focus[0].spread_radius, px(3.0));
+            assert_eq!(inset_focus[1].spread_radius, px(1.0));
+            assert_eq!(inset_focus[1].color, t.surface);
+        }
     }
 
     #[test]
@@ -522,6 +691,7 @@ mod tests {
             ("ui_kit.rs", include_str!("ui_kit.rs")),
             ("timeline.rs", include_str!("timeline.rs")),
             ("main.rs", include_str!("main.rs")),
+            ("settings_window.rs", include_str!("settings_window.rs")),
         ];
         let needle = ".text_size(px(";
         let mut violations = Vec::new();
@@ -550,6 +720,7 @@ mod tests {
             ("ui_kit.rs", include_str!("ui_kit.rs")),
             ("timeline.rs", include_str!("timeline.rs")),
             ("main.rs", include_str!("main.rs")),
+            ("settings_window.rs", include_str!("settings_window.rs")),
         ];
         let needles = ["rgb(", "rgb_hsla(", "hsla("];
         let mut violations = Vec::new();

@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod dialogs;
 pub mod ipc;
 pub mod taskbar;
+pub mod window;
 
 use std::fmt;
 
