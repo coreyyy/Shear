@@ -3396,7 +3396,7 @@ fn build_video_context_menu_items(
         menu_cmd(MENU_ROTATE_CW, "Rotate 90° clockwise", None, can_rotate),
         menu_cmd(
             MENU_TOGGLE_CROP,
-            if is_cropped { "Remove crop" } else { "Crop" },
+            if is_cropped { "Turn off crop" } else { "Crop" },
             Some("C"),
             can_rotate,
         ),
@@ -8247,8 +8247,9 @@ impl ShearApp {
     }
 
     fn shown_crop(&self) -> Option<CropEdit> {
-        self.crop.filter(|_| {
-            self.export_mode == ExportMode::Transcode
+        self.crop.filter(|edit| {
+            edit.is_on()
+                && self.export_mode == ExportMode::Transcode
                 && self.merge_queue.is_none()
                 && self.current_has_enabled_video()
         })
@@ -8277,10 +8278,12 @@ impl ShearApp {
         if !self.can_change_crop() {
             return;
         }
-        self.crop = aspect.and_then(|aspect| match self.crop {
-            Some(edit) => Some(edit.with_aspect(aspect)),
-            None => Crop::new(self.rotated_video_dims(), aspect).map(CropEdit::new),
-        });
+        self.crop = match (self.crop, aspect) {
+            (Some(edit), Some(aspect)) => Some(edit.with_aspect(aspect)),
+            (Some(edit), None) => Some(edit.turned_on(false)),
+            (None, Some(aspect)) => Crop::new(self.rotated_video_dims(), aspect).map(CropEdit::new),
+            (None, None) => None,
+        };
     }
 
     fn toggle_crop(&mut self, cx: &mut Context<Self>) {
@@ -8296,8 +8299,9 @@ impl ShearApp {
         }
         self.stop_preview_mode();
         self.set_export_mode(ExportMode::Transcode);
-        if self.crop.is_none() {
-            self.set_crop_aspect(Some(CropAspect::Free));
+        match self.crop {
+            Some(edit) => self.crop = Some(edit.turned_on(true)),
+            None => self.set_crop_aspect(Some(CropAspect::Free)),
         }
         self.set_inspector_open(true);
         self.inspector.select_tab(InspectorTab::Export);
@@ -22840,7 +22844,7 @@ mod tests {
                 label,
                 enabled: false,
                 ..
-            } if label == "Remove crop"
+            } if label == "Turn off crop"
         )));
         assert!(playing_trimmed_max.iter().any(|i| matches!(
             i,
@@ -37549,7 +37553,7 @@ mod tests {
 
     fn crop_size(app: &gpui::Entity<ShearApp>, cx: &gpui::VisualTestContext) -> Option<(u32, u32)> {
         app.read_with(cx, |a, _| {
-            let rect = a.crop?.crop().rect();
+            let rect = a.crop.filter(CropEdit::is_on)?.crop().rect();
             Some((rect.width, rect.height))
         })
     }
@@ -37709,7 +37713,7 @@ mod tests {
         let open_row = cx.debug_bounds("tc-crop-1").expect("the row is open");
         let receipt = cx.debug_bounds("exp-receipt").unwrap();
         assert!(open_row.bottom() <= receipt.top(), "and scrolled into view");
-        assert_eq!(menu_label(cx), "Remove crop");
+        assert_eq!(menu_label(cx), "Turn off crop");
         cx.simulate_keystrokes("c");
         cx.run_until_parked();
         assert_eq!(crop_size(&app, cx), None);
@@ -37737,6 +37741,64 @@ mod tests {
         assert!(app.read_with(cx, |a, _| a.export_mode == ExportMode::Transcode));
         toggle(cx);
         assert_eq!(crop_size(&app, cx), None);
+    }
+
+    #[gpui::test]
+    fn a_crop_turned_off_comes_back_where_it_was(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let [other] = empty_clips(dir.path(), ["other.mp4"]);
+        let (app, cx) = crop_editor(cx);
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                a.shown_crop()
+                    .map(|edit| (edit.crop().aspect(), edit.crop().rect()))
+            })
+        };
+        let press_c = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("c");
+            cx.run_until_parked();
+        };
+        let at = |x, y| CropRect {
+            x,
+            y,
+            width: 720,
+            height: 720,
+        };
+        set_crop(&app, cx, Some(CropAspect::Square));
+        let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.6, 0.5));
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        let placed = Some((CropAspect::Square, at(408, 0)));
+        assert_eq!(shown(cx), placed);
+
+        press_c(cx);
+        assert_eq!(shown(cx), None);
+        assert_eq!(
+            app.read_with(cx, |a, _| (a.export_picture_dims(), a.sent_crop_overlay)),
+            ((1280, 720), None),
+            "an export keeps the whole picture"
+        );
+        press_c(cx);
+        assert_eq!(shown(cx), placed, "C brings it back");
+
+        set_crop(&app, cx, None);
+        assert_eq!(shown(cx), None);
+        set_crop(&app, cx, Some(CropAspect::Square));
+        assert_eq!(shown(cx), placed, "so does its own shape");
+        set_crop(&app, cx, None);
+        set_crop(&app, cx, Some(CropAspect::Free));
+        assert_eq!(shown(cx), Some((CropAspect::Free, at(408, 0))));
+
+        press_c(cx);
+        app.update(cx, |a, _| a.set_export_rotation(90));
+        assert_eq!(shown(cx), None, "turning the picture leaves it off");
+        press_c(cx);
+        assert_eq!(shown(cx), Some((CropAspect::Free, at(0, 408))));
+
+        press_c(cx);
+        assert!(app.update(cx, |a, _| a.open_media(other)));
+        assert!(app.read_with(cx, |a, _| a.crop.is_none()));
     }
 
     #[gpui::test]
@@ -37854,6 +37916,7 @@ mod tests {
         assert!(sheet_shows(cx, "tc-res-row", "480p"));
         assert!(planned_name(cx).contains("480p"));
 
+        set_crop(&app, cx, Some(CropAspect::Wide));
         set_crop(&app, cx, Some(CropAspect::Free));
         let (from, to) = (on_picture(cx, 0.999, 0.5), on_picture(cx, 0.05, 0.5));
         cx.simulate_mouse_down(from, MouseButton::Left, Default::default());

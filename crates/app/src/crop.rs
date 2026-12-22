@@ -8,6 +8,7 @@ const DRAG_THRESHOLD: f64 = 3.0;
 pub(crate) struct CropEdit {
     crop: Crop,
     grip: Grip,
+    is_on: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +54,18 @@ impl CropEdit {
         Self {
             crop,
             grip: Grip::Away,
+            is_on: true,
+        }
+    }
+
+    pub(crate) fn is_on(&self) -> bool {
+        self.is_on
+    }
+
+    pub(crate) fn turned_on(self, is_on: bool) -> Self {
+        Self {
+            is_on,
+            ..Self::new(self.crop)
         }
     }
 
@@ -61,11 +74,14 @@ impl CropEdit {
     }
 
     pub(crate) fn with_aspect(self, aspect: CropAspect) -> Self {
+        if !self.is_on && aspect == self.crop.aspect() {
+            return self.turned_on(true);
+        }
         Self::new(self.crop.with_aspect(aspect))
     }
 
     pub(crate) fn turned_cw(self, quarter_turns: u32) -> Self {
-        Self::new(self.crop.turned_cw(quarter_turns))
+        Self::new(self.crop.turned_cw(quarter_turns)).turned_on(self.is_on)
     }
 
     pub(crate) fn is_held(&self) -> bool {
