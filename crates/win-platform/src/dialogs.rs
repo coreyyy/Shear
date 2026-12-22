@@ -22,7 +22,9 @@ pub enum UnsavedChangesKind {
 pub fn format_discard_edits_prompt(kind: UnsavedChangesKind, action_label: &str) -> String {
     match kind {
         UnsavedChangesKind::SingleFileEdits => {
-            format!("You have unexported trims or pins.\n\nDiscard changes and {action_label}?")
+            format!(
+                "You have unexported trims, crops or pins.\n\nDiscard changes and {action_label}?"
+            )
         }
         UnsavedChangesKind::MergeQueue => format!(
             "You have an unmerged clip order.\n\nDiscard the merge queue and {action_label}?"
@@ -66,7 +68,9 @@ pub fn format_cancel_export_prompt(
 ) -> String {
     let edits = match discards {
         None => "",
-        Some(UnsavedChangesKind::SingleFileEdits) => " Unexported trims or pins are discarded too.",
+        Some(UnsavedChangesKind::SingleFileEdits) => {
+            " Unexported trims, crops or pins are discarded too."
+        }
         Some(UnsavedChangesKind::MergeQueue) => " The unmerged clip order is discarded too.",
     };
     format!(
@@ -899,7 +903,9 @@ mod tests {
         for action in ["open a different video", "start a merge", "close Shear"] {
             assert_eq!(
                 format_discard_edits_prompt(SingleFileEdits, action),
-                format!("You have unexported trims or pins.\n\nDiscard changes and {action}?")
+                format!(
+                    "You have unexported trims, crops or pins.\n\nDiscard changes and {action}?"
+                )
             );
         }
         for action in ["open a different video", "leave Merge", "close Shear"] {
@@ -945,7 +951,7 @@ mod tests {
         let dirty = format_cancel_export_prompt("clip-cut.mp4", Some(SingleFileEdits));
         assert_eq!(
             dirty,
-            format!("{clean} Unexported trims or pins are discarded too.")
+            format!("{clean} Unexported trims, crops or pins are discarded too.")
         );
 
         let merge = format_cancel_export_prompt("merged.mp4", Some(MergeQueue));

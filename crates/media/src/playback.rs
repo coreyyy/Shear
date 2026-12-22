@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use shear_domain::JobGen;
+use shear_domain::{JobGen, PictureArea};
 
 use crate::MediaError;
+use crate::crop_overlay::CropOverlay;
 
 #[derive(Clone, Debug)]
 pub enum PlaybackCommand {
@@ -27,6 +28,7 @@ pub enum PlaybackCommand {
     },
     SetAudioTrack(i64),
     SetVideoRotate(i32),
+    SetCropOverlay(Option<CropOverlay>),
     SetVolume(f64),
     SetPlaybackSpeed(f64),
     SetShuttle(f64),
@@ -64,6 +66,7 @@ pub enum PlaybackEvent {
         vo: String,
         hwdec: String,
     },
+    PictureArea(PictureArea),
     SnapshotSaved {
         path: PathBuf,
     },
@@ -85,11 +88,50 @@ mod win_actor {
     use shear_media_sys::mpv::{
         LoadedMpv, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
         MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
-        MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MpvEventProperty,
+        MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_NONE, MpvEventProperty,
     };
 
     const OBS_TIME_POS: u64 = 1;
     const OBS_PAUSE: u64 = 2;
+    const OBS_PICTURE_AREA: u64 = 3;
+
+    const CROP_OVERLAY_ID: &str = "1";
+
+    fn read_picture_area(api: &LoadedMpv, ctx: *mut c_void) -> ((f64, f64), PictureArea) {
+        let dim = |name: &str| {
+            api.get_f64(ctx, &format!("osd-dimensions/{name}"))
+                .unwrap_or(0.0)
+        };
+        let (w, h) = (dim("w"), dim("h"));
+        let (left, top) = (dim("ml"), dim("mt"));
+        let area = PictureArea {
+            left,
+            top,
+            width: (w - left - dim("mr")).max(0.0),
+            height: (h - top - dim("mb")).max(0.0),
+        };
+        ((w, h), area)
+    }
+
+    fn draw_crop_overlay(
+        api: &LoadedMpv,
+        ctx: *mut c_void,
+        overlay: Option<CropOverlay>,
+        window: (f64, f64),
+        area: PictureArea,
+    ) -> Result<(), String> {
+        let events = overlay.map_or_else(String::new, |o| o.ass_events(area));
+        let format = if events.is_empty() {
+            "none"
+        } else {
+            "ass-events"
+        };
+        let (w, h) = (format!("{:.0}", window.0), format!("{:.0}", window.1));
+        api.command_strs(
+            ctx,
+            &["osd-overlay", CROP_OVERLAY_ID, format, &events, &w, &h],
+        )
+    }
 
     /// Single-owner OS thread wrapping `*mut mpv_handle` with Mode A latest-wins exact-PTS seeking.
     /// Zero idle CPU when paused: sleeps inside `mpv_wait_event(..., -1.0)` until `mpv_wakeup`.
@@ -150,6 +192,7 @@ mod win_actor {
                         }
                         api_bg.observe(ctx, OBS_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE)?;
                         api_bg.observe(ctx, OBS_PAUSE, "pause", MPV_FORMAT_FLAG)?;
+                        api_bg.observe(ctx, OBS_PICTURE_AREA, "osd-dimensions", MPV_FORMAT_NONE)?;
                         Ok(())
                     })();
 
@@ -168,6 +211,10 @@ mod win_actor {
                     let mut base_speed: f64 = 1.0;
                     let mut shuttle_modified = false;
                     let mut last_fast_seek_pts: Option<f64> = None;
+                    let mut crop_overlay: Option<CropOverlay> = None;
+                    let mut window_px = (0.0, 0.0);
+                    let mut picture_area = PictureArea::default();
+                    let mut redraw_crop = false;
                     let mut running = true;
 
                     let apply_base_speed = |ctx: *mut c_void, speed: f64| {
@@ -274,6 +321,10 @@ mod win_actor {
                                         },
                                     };
                                     let _ = api_bg.set_string(ctx, "video-rotate", norm);
+                                }
+                                PlaybackCommand::SetCropOverlay(next) => {
+                                    redraw_crop |= next != crop_overlay;
+                                    crop_overlay = next;
                                 }
                                 PlaybackCommand::SetVolume(vol) => {
                                     let v = format!("{:.1}", vol.clamp(0.0, 150.0));
@@ -397,6 +448,18 @@ mod win_actor {
                             }
                         }
 
+                        if std::mem::take(&mut redraw_crop)
+                            && let Err(e) = draw_crop_overlay(
+                                &api_bg,
+                                ctx,
+                                crop_overlay,
+                                window_px,
+                                picture_area,
+                            )
+                        {
+                            let _ = ev_tx.send(PlaybackEvent::Error(e));
+                        }
+
                         let wait_timeout = if pending_unload_ack.is_some() {
                             0.02
                         } else {
@@ -455,7 +518,14 @@ mod win_actor {
                                 MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {
                                     // SAFETY: `ev.data` points to `mpv_event_property` for PROPERTY_CHANGE.
                                     let prop = unsafe { &*(ev.data.cast::<MpvEventProperty>()) };
-                                    if !prop.data.is_null() {
+                                    if ev.reply_userdata == OBS_PICTURE_AREA {
+                                        let (window, area) = read_picture_area(&api_bg, ctx);
+                                        if (window, area) != (window_px, picture_area) {
+                                            (window_px, picture_area) = (window, area);
+                                            let _ = ev_tx.send(PlaybackEvent::PictureArea(area));
+                                            redraw_crop = crop_overlay.is_some();
+                                        }
+                                    } else if !prop.data.is_null() {
                                         match ev.reply_userdata {
                                             OBS_TIME_POS if prop.format == MPV_FORMAT_DOUBLE => {
                                                 // SAFETY: Format is confirmed `MPV_FORMAT_DOUBLE`.

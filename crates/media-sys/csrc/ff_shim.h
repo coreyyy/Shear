@@ -123,6 +123,11 @@ typedef struct ShearTranscodeOptions {
     int32_t strip_metadata;
     int32_t gif_fps;
     int32_t gif_max_width;
+    /* The part of the turned picture to keep, in its pixels. A width of 0 keeps all of it. */
+    int32_t crop_x;
+    int32_t crop_y;
+    int32_t crop_w;
+    int32_t crop_h;
 } ShearTranscodeOptions;
 
 typedef struct ShearVerifyResult {

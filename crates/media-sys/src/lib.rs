@@ -150,6 +150,10 @@ pub struct ShearTranscodeOptions {
     pub strip_metadata: i32,
     pub gif_fps: i32,
     pub gif_max_width: i32,
+    pub crop_x: i32,
+    pub crop_y: i32,
+    pub crop_w: i32,
+    pub crop_h: i32,
 }
 
 #[repr(C)]

@@ -9,29 +9,47 @@ use shear_domain::{
 };
 use smallvec::SmallVec;
 
+use crate::crop::CropEdit;
+
 pub const MAX_ZOOM_THUMB_TILES: usize = 256;
 pub const MAX_TIMECODE_LEN: usize = 16;
-pub const MAX_SIZE_LIMIT_LEN: usize = 6;
 pub const MAX_SIZE_LIMIT_MB: u32 = 9_999;
 
-/// Inline whole-megabyte editor for Re-encode `Max size` custom input.
-/// Rejects fractions, zero, and out-of-range input explicitly instead of silently stripping chars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetField {
+    SizeLimit,
+    Crop,
+}
+
+impl SheetField {
+    const fn max_len(self) -> usize {
+        match self {
+            Self::SizeLimit => 6,
+            Self::Crop => 11,
+        }
+    }
+}
+
+/// Inline text editor for a custom value in the export sheet.
+/// Bad input is refused explicitly instead of silently stripping chars.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SizeLimitEditor {
+pub struct FieldEditor {
+    pub field: SheetField,
     pub text: String,
-    pub previous_mb: Option<NonZeroU32>,
+    pub previous: Option<String>,
     pub anchor: usize,
     pub caret: usize,
 }
 
-impl SizeLimitEditor {
+impl FieldEditor {
     #[must_use]
-    pub fn open(current: Option<NonZeroU32>) -> Self {
-        let text = current.map(|v| v.get().to_string()).unwrap_or_default();
+    pub fn open(field: SheetField, current: Option<String>) -> Self {
+        let text = current.clone().unwrap_or_default();
         let len = text.chars().count();
         Self {
+            field,
             text,
-            previous_mb: current,
+            previous: current,
             anchor: 0,
             caret: len,
         }
@@ -77,7 +95,7 @@ impl SizeLimitEditor {
         }
         let del_count = self.selected_range().map_or(0, |(lo, hi)| hi - lo);
         let remaining = self.len_chars().saturating_sub(del_count);
-        if remaining >= MAX_SIZE_LIMIT_LEN {
+        if remaining >= self.field.max_len() {
             return false;
         }
         self.delete_selection();
@@ -96,7 +114,7 @@ impl SizeLimitEditor {
         }
         let del_count = self.selected_range().map_or(0, |(lo, hi)| hi - lo);
         let remaining = self.len_chars().saturating_sub(del_count);
-        let room = MAX_SIZE_LIMIT_LEN.saturating_sub(remaining);
+        let room = self.field.max_len().saturating_sub(remaining);
         if room == 0 {
             return false;
         }
@@ -478,6 +496,7 @@ pub struct EditSnapshot {
     pub pins: Vec<FrameIndex>,
     pub enabled_streams: Vec<StreamIndex>,
     pub merge_segments: bool,
+    pub crop: Option<CropEdit>,
 }
 
 impl EditSnapshot {
@@ -496,6 +515,15 @@ impl EditSnapshot {
             pins: Vec::new(),
             enabled_streams,
             merge_segments: true,
+            crop: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_crop(&self, edit: CropEdit) -> Self {
+        Self {
+            crop: Some(edit),
+            ..self.clone()
         }
     }
 
@@ -756,6 +784,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         }
     }
 
@@ -887,6 +916,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert!(!tiny.split_segment_at(0, FrameIndex(11)));
 
@@ -962,6 +992,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let mut stack = UndoStack::new(initial.clone(), 64);
 

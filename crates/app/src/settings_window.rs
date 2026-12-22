@@ -96,10 +96,29 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Key("I"), Sep("/"), Key("O"), Sep("/"), Gesture("Drag")],
             ),
+            (
+                "Crop / swap sides / draw",
+                false,
+                &[Key("C"), Sep("/"), Key("X"), Sep("/"), Gesture("Drag")],
+            ),
+            (
+                "Move crop (Shift for 10 px)",
+                false,
+                &[Key("Ctrl"), Key("Arrows")],
+            ),
+            (
+                "Hide outside crop / guide",
+                false,
+                &[Key("H"), Sep("/"), Key("Shift"), Key("O")],
+            ),
             ("Toggle pin", true, &[Key("M")]),
             ("Split / add clip", false, &[Key("S"), Sep("/"), Key("A")]),
             ("Context menu", false, &[Gesture("Right-click")]),
-            ("Bypass snapping", false, &[Gesture("Hold"), Key("Alt")]),
+            (
+                "Snapping off / crop from middle",
+                false,
+                &[Gesture("Hold"), Key("Alt")],
+            ),
             (
                 "Reorder / remove clip",
                 false,
@@ -112,7 +131,11 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Gesture("Drag"), Sep("/"), Key("Shift"), Gesture("Scroll")],
             ),
-            ("Fine scrub", false, &[Key("Shift"), Gesture("Drag")]),
+            (
+                "Fine scrub / keep crop shape",
+                false,
+                &[Key("Shift"), Gesture("Drag")],
+            ),
             (
                 "Zoom / fit",
                 false,

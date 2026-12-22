@@ -12,6 +12,10 @@ const MIN_PASSTHRU_TARGET_MB: u32 = 500;
 const REF_1080P_PIXELS: f64 = 1920.0 * 1080.0;
 const MP4_PASSTHRU_AUDIO_CODECS: [&str; 5] = ["aac", "mp3", "alac", "ac3", "eac3"];
 
+/// The smallest picture side to hand an encoder. NVENC, the strictest measured, refuses H.264
+/// under 146 px wide, and HEVC and AV1 under 130.
+pub const MIN_ENCODED_SIDE: u32 = 160;
+
 pub const SIZE_LIMIT_LADDER_MB: [u32; 4] = [10, 20, 50, 100];
 const FIX_SUGGESTION_LADDER_MB: [u32; 7] = [10, 20, 50, 100, 250, 500, 1000];
 
@@ -566,6 +570,18 @@ const fn cap_even_dimension(src: u32, cap: u32) -> u32 {
     if even > 0 { even } else { capped }
 }
 
+#[must_use]
+pub fn encodable_height(height: u32, src_width: u32, src_height: u32) -> u32 {
+    let shorter = src_width.min(src_height);
+    if shorter == 0 {
+        return height;
+    }
+    let floor = (f64::from(MIN_ENCODED_SIDE) * f64::from(src_height) / f64::from(shorter)).ceil();
+    height
+        .max((floor as u32).next_multiple_of(2))
+        .min(cap_even_dimension(src_height, 0))
+}
+
 const fn cap_fps(current: u32, cap: u32) -> u32 {
     if current == 0 || current > cap {
         cap
@@ -676,8 +692,11 @@ pub fn plan_transcode(
     let h264_fallback = config.codec == VideoCodecChoice::H264 && !encoders.h264_mf;
     let audio_muted = config.audio == TranscodeAudioMode::Mute || !has_audio;
     let container_reserve = (output_duration_sec * CONTAINER_RESERVE_BYTES_PER_SEC).ceil();
-    let requested_height =
-        cap_even_dimension(src_height, config.max_resolution.cap_height(src_height));
+    let requested_height = encodable_height(
+        cap_even_dimension(src_height, config.max_resolution.cap_height(src_height)),
+        src_width,
+        src_height,
+    );
     let requested_fps = config.max_fps.as_max_fps().unwrap_or(0);
 
     match config.rate_control() {
@@ -739,6 +758,7 @@ pub fn plan_transcode(
             } else if raw_video_kbps < 5_500.0 * eff {
                 max_height = cap_even_dimension(max_height, 1440);
             }
+            max_height = encodable_height(max_height, src_width, src_height);
 
             let fit_reduced_height = requested_height > 0 && max_height < requested_height;
             let fit_reduced_fps = max_fps > 0 && (requested_fps == 0 || max_fps < requested_fps);
@@ -1119,6 +1139,54 @@ mod tests {
         )
         .expect("sw fallback plan");
         assert!(sw_plan.h264_fallback);
+    }
+
+    #[test]
+    fn a_height_is_raised_only_until_the_shorter_side_can_be_encoded() {
+        assert_eq!(encodable_height(480, 1920, 1080), 480);
+        assert_eq!(encodable_height(240, 1080, 1920), 286, "160.9 px wide");
+        assert_eq!(encodable_height(480, 270, 1080), 640);
+        assert_eq!(encodable_height(720, 270, 1080), 720);
+        assert_eq!(encodable_height(480, 160, 1080), 1080);
+        assert_eq!(encodable_height(240, 1920, 200), 200);
+        assert_eq!(encodable_height(480, 100, 1080), 1080);
+        assert_eq!(encodable_height(96, 128, 96), 96);
+        assert_eq!(encodable_height(480, 101, 1081), 1080);
+        assert_eq!(encodable_height(480, 0, 0), 480);
+    }
+
+    #[test]
+    fn plans_for_thin_pictures_stay_wide_enough_to_encode() {
+        let plan = |config, seconds, width, height| {
+            plan_transcode(
+                config,
+                seconds,
+                width,
+                height,
+                true,
+                Some("aac"),
+                ExportSpeed::Normal,
+                ALL_ENCODERS,
+            )
+            .unwrap()
+        };
+        let capped = TranscodeConfig {
+            max_resolution: ResolutionCap::P480,
+            ..Default::default()
+        };
+        assert_eq!(plan(capped, 10.0, 270, 1080).max_height, 640);
+        assert_eq!(plan(capped, 10.0, 608, 1080).max_height, 480);
+
+        let tight = TranscodeConfig {
+            size_limit_mb: NonZeroU32::new(10),
+            ..Default::default()
+        };
+        let strip = plan(tight, 300.0, 270, 1080);
+        assert_eq!(strip.max_height, 640);
+        assert!(strip.fit_reduced_height);
+        let thinnest = plan(tight, 300.0, 160, 1080);
+        assert_eq!(thinnest.max_height, 1080);
+        assert!(!thinnest.fit_reduced_height);
     }
 
     #[test]

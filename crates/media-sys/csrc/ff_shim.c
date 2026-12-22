@@ -4442,17 +4442,42 @@ cleanup:
     return rc;
 }
 
-static void append_transpose_prefix(int total_rot_cw, char *buf, size_t buf_len) {
-    if (!buf || buf_len == 0) return;
+static void format_geometry_prefix(
+    int total_rot_cw,
+    const ShearTranscodeOptions *options,
+    const AVFrame *frame,
+    int src_w,
+    int src_h,
+    char *buf,
+    size_t buf_len
+) {
+    const char *transpose = "";
     if (total_rot_cw == 90) {
-        snprintf(buf, buf_len, "transpose=1,");
+        transpose = "transpose=1,";
     } else if (total_rot_cw == 180) {
-        snprintf(buf, buf_len, "transpose=1,transpose=1,");
+        transpose = "transpose=1,transpose=1,";
     } else if (total_rot_cw == 270) {
-        snprintf(buf, buf_len, "transpose=2,");
-    } else {
-        buf[0] = '\0';
+        transpose = "transpose=2,";
     }
+    if (options->crop_w <= 0) {
+        snprintf(buf, buf_len, "%s", transpose);
+        return;
+    }
+    char resize[64] = "";
+    if (frame->width != src_w || frame->height != src_h) {
+        snprintf(resize, sizeof(resize), "scale=%d:%d:flags=lanczos,", src_w, src_h);
+    }
+    snprintf(
+        buf,
+        buf_len,
+        "%s%scrop=%d:%d:%d:%d,",
+        resize,
+        transpose,
+        options->crop_w,
+        options->crop_h,
+        options->crop_x,
+        options->crop_y
+    );
 }
 
 static int probe_mf_encoder(const char *name, int hw_encoding) {
@@ -4821,7 +4846,7 @@ static int transcode_build_video_graph(
 static void transcode_format_video_descr(
     int is_gif,
     int use_hdr_tonemap,
-    const char *rot_prefix,
+    const char *geometry_prefix,
     int target_fps,
     int out_w,
     int out_h,
@@ -4844,7 +4869,7 @@ static void transcode_format_video_descr(
                 "[s0]palettegen=stats_mode=diff[p];"
                 "[s1][p]paletteuse=dither=sierra2_4a",
                 gif_fps,
-                rot_prefix,
+                geometry_prefix,
                 hdr_chain,
                 gif_max_width,
                 gif_max_height
@@ -4857,7 +4882,7 @@ static void transcode_format_video_descr(
                 "[s0]palettegen=stats_mode=diff[p];"
                 "[s1][p]paletteuse=dither=sierra2_4a",
                 gif_fps,
-                rot_prefix,
+                geometry_prefix,
                 hdr_chain,
                 gif_max_width
             );
@@ -4868,7 +4893,7 @@ static void transcode_format_video_descr(
             out_buf_len,
             "fps=fps=%d,%s%sscale=%d:%d:flags=lanczos,format=%s",
             target_fps,
-            rot_prefix,
+            geometry_prefix,
             hdr_chain,
             out_w,
             out_h,
@@ -5165,22 +5190,35 @@ int shear_transcode_segments(
     if (gif_max_width < 16) gif_max_width = 16;
     int gif_max_height = options->max_height > 0 ? options->max_height : 0;
 
-    if (!is_gif) {
-        int src_w = in_vst->codecpar->width > 0 ? in_vst->codecpar->width : v_dec->width;
-        int src_h = in_vst->codecpar->height > 0 ? in_vst->codecpar->height : v_dec->height;
-        int rot_w = (total_rot_cw == 90 || total_rot_cw == 270) ? src_h : src_w;
-        int rot_h = (total_rot_cw == 90 || total_rot_cw == 270) ? src_w : src_h;
-        if (rot_w < 2) rot_w = 2;
-        if (rot_h < 2) rot_h = 2;
+    int src_w = in_vst->codecpar->width > 0 ? in_vst->codecpar->width : v_dec->width;
+    int src_h = in_vst->codecpar->height > 0 ? in_vst->codecpar->height : v_dec->height;
+    int pic_w = (total_rot_cw == 90 || total_rot_cw == 270) ? src_h : src_w;
+    int pic_h = (total_rot_cw == 90 || total_rot_cw == 270) ? src_w : src_h;
+    if (options->crop_w != 0) {
+        if (options->crop_x < 0 || options->crop_y < 0 ||
+            options->crop_w < 2 || options->crop_h < 2 ||
+            options->crop_w > pic_w - options->crop_x ||
+            options->crop_h > pic_h - options->crop_y) {
+            set_err(err_buf, err_buf_len, "crop is outside the picture");
+            rc = SHEAR_ERR_INVALID_ARG;
+            goto cleanup;
+        }
+        pic_w = options->crop_w;
+        pic_h = options->crop_h;
+    }
 
-        if (options->max_height > 0 && rot_h > options->max_height) {
+    if (!is_gif) {
+        if (pic_w < 2) pic_w = 2;
+        if (pic_h < 2) pic_h = 2;
+
+        if (options->max_height > 0 && pic_h > options->max_height) {
             mp4_out_h = options->max_height & ~1;
             if (mp4_out_h < 2) mp4_out_h = 2;
-            int scaled_w = (int)llround((double)rot_w * (double)mp4_out_h / (double)rot_h);
+            int scaled_w = (int)llround((double)pic_w * (double)mp4_out_h / (double)pic_h);
             mp4_out_w = (scaled_w + 1) & ~1;
         } else {
-            mp4_out_w = rot_w & ~1;
-            mp4_out_h = rot_h & ~1;
+            mp4_out_w = pic_w & ~1;
+            mp4_out_h = pic_h & ~1;
         }
         if (mp4_out_w < 2) mp4_out_w = 2;
         if (mp4_out_h < 2) mp4_out_h = 2;
@@ -5745,14 +5783,22 @@ int shear_transcode_segments(
                         }
                     }
 
-                    char rot_prefix[64];
-                    append_transpose_prefix(total_rot_cw, rot_prefix, sizeof(rot_prefix));
+                    char geometry_prefix[192];
+                    format_geometry_prefix(
+                        total_rot_cw,
+                        options,
+                        dec_v_frame,
+                        src_w,
+                        src_h,
+                        geometry_prefix,
+                        sizeof(geometry_prefix)
+                    );
                     const char *pix_name = av_get_pix_fmt_name(mp4_pix_fmt);
                     char v_descr[768];
                     transcode_format_video_descr(
                         is_gif,
                         frame_is_hdr,
-                        rot_prefix,
+                        geometry_prefix,
                         target_fps,
                         mp4_out_w,
                         mp4_out_h,

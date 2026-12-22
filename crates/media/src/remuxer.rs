@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use shear_domain::{
-    AvailableEncoders, ExportPlan, ExportSpeed, MediaIndex, RequestedRange, ResolvedAudioPlan,
-    ResolvedRateControl, SafeCutRange, SpeedAudioPolicy, StreamIndex, TranscodePlan,
-    VideoCodecChoice,
+    AvailableEncoders, CropRect, ExportPlan, ExportSpeed, MediaIndex, RequestedRange,
+    ResolvedAudioPlan, ResolvedRateControl, SafeCutRange, SpeedAudioPolicy, StreamIndex,
+    TranscodePlan, VideoCodecChoice, encodable_height,
 };
 use shear_media_sys::{
     SHEAR_AUDIO_AAC, SHEAR_AUDIO_MUTE, SHEAR_AUDIO_PASSTHRU, SHEAR_ERR_CANCELLED,
@@ -42,6 +42,7 @@ pub struct TranscodeExportOptions {
     pub plan: TranscodePlan,
     pub speed: ExportSpeed,
     pub rotation_cw_deg: i32,
+    pub crop: Option<CropRect>,
     pub strip_metadata: bool,
 }
 
@@ -165,6 +166,9 @@ fn transcode_options_to_raw(
         }
     };
     let (speed_num, speed_den) = options.speed.rational();
+    let crop = options.crop.map_or([0; 4], |crop| {
+        [crop.x, crop.y, crop.width, crop.height].map(|v| i32::try_from(v).unwrap_or(i32::MAX))
+    });
 
     ShearTranscodeOptions {
         video_codec,
@@ -182,11 +186,15 @@ fn transcode_options_to_raw(
         strip_metadata: i32::from(options.strip_metadata),
         gif_fps: 0,
         gif_max_width: 0,
+        crop_x: crop[0],
+        crop_y: crop[1],
+        crop_w: crop[2],
+        crop_h: crop[3],
     }
 }
 
 const SIZE_RETRY_PASSES: u32 = 2;
-const SIZE_RETRY_HEIGHT_TIERS: [i32; 4] = [720, 480, 360, 240];
+const SIZE_RETRY_HEIGHT_TIERS: [u32; 4] = [720, 480, 360, 240];
 const CONTAINER_BYTES_PER_SEC: f64 = 2_048.0;
 /// The rate `plan_transcode` budgets for audio it passes through.
 const PASSTHRU_AUDIO_KBPS: u32 = 192;
@@ -220,29 +228,33 @@ fn size_retry_kbps(
     scaled.min(budget).round().max(120.0) as u32
 }
 
-/// The export height one tier below `height`, or `height` itself once no tier is lower.
-fn lower_height_tier(height: i32) -> i32 {
-    SIZE_RETRY_HEIGHT_TIERS
+fn lower_height_tier(height: u32, picture: (u32, u32)) -> u32 {
+    let uncapped = |height: u32| if height > 0 { height } else { u32::MAX };
+    let height = uncapped(height).min(uncapped(picture.1));
+    let tier = SIZE_RETRY_HEIGHT_TIERS
         .into_iter()
         .find(|&tier| tier < height)
-        .unwrap_or(height)
+        .unwrap_or(height);
+    encodable_height(tier, picture.0, picture.1)
 }
 
-/// The height the source's picture shows at once turned, or `None` when its probe gave no size.
-fn displayed_height(index: &MediaIndex, rotation_cw_deg: i32) -> Option<i32> {
-    let picture = index
+fn encoded_picture(index: &MediaIndex, options: &TranscodeExportOptions) -> (u32, u32) {
+    if let Some(crop) = options.crop {
+        return (crop.width, crop.height);
+    }
+    let Some(picture) = index
         .streams
         .iter()
-        .find(|s| s.index == index.primary_video_stream)?
-        .picture
-        .as_ref()?;
-    let sideways = (picture.rotation_deg + rotation_cw_deg).rem_euclid(180) == 90;
-    let height = if sideways {
-        picture.width
-    } else {
-        picture.height
+        .find(|s| s.index == index.primary_video_stream)
+        .and_then(|s| s.picture.as_ref())
+    else {
+        return (0, 0);
     };
-    i32::try_from(height).ok().filter(|&h| h > 0)
+    if (picture.rotation_deg + options.rotation_cw_deg).rem_euclid(180) == 90 {
+        (picture.height, picture.width)
+    } else {
+        (picture.width, picture.height)
+    }
 }
 
 // Windows MFStartup/MFShutdown inside FFmpeg's mfenc.c deadlocks under concurrent session teardown.
@@ -617,10 +629,11 @@ where
             // An encoder at its quality floor ignores a lower bitrate, so a pass after the
             // first also shrinks the picture.
             if pass > 0 {
-                let uncapped = |height: i32| if height > 0 { height } else { i32::MAX };
-                let source = displayed_height(index, options.rotation_cw_deg).unwrap_or(0);
-                raw_opts.max_height =
-                    lower_height_tier(uncapped(raw_opts.max_height).min(uncapped(source)));
+                let height = lower_height_tier(
+                    raw_opts.max_height.unsigned_abs(),
+                    encoded_picture(index, &options),
+                );
+                raw_opts.max_height = i32::try_from(height).unwrap_or(i32::MAX);
             }
             kbps = size_retry_kbps(kbps, actual_bytes, target_max_bytes, non_video, output_sec);
             let max_kbps = (kbps.saturating_mul(115) / 100).max(kbps);
@@ -698,7 +711,7 @@ mod tests {
     #[test]
     fn size_retry_steps_down_one_height_tier_and_never_up() {
         for (height, lower) in [
-            (i32::MAX, 720),
+            (0, 720),
             (1080, 720),
             (721, 720),
             (720, 480),
@@ -708,8 +721,20 @@ mod tests {
             (240, 240),
             (144, 144),
         ] {
-            assert_eq!(lower_height_tier(height), lower, "{height}");
+            assert_eq!(lower_height_tier(height, (0, 0)), lower, "{height}");
         }
+        assert_eq!(lower_height_tier(0, (1920, 1080)), 720);
+        assert_eq!(lower_height_tier(0, (640, 480)), 360);
+        assert_eq!(lower_height_tier(720, (640, 360)), 240);
+        assert_eq!(lower_height_tier(0, (256, 144)), 144);
+    }
+
+    #[test]
+    fn size_retry_keeps_a_thin_picture_wide_enough_to_encode() {
+        assert_eq!(lower_height_tier(1080, (270, 1080)), 720);
+        assert_eq!(lower_height_tier(720, (270, 1080)), 640);
+        assert_eq!(lower_height_tier(640, (270, 1080)), 640);
+        assert_eq!(lower_height_tier(1080, (160, 1080)), 1080);
     }
 
     #[test]
