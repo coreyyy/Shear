@@ -9,6 +9,8 @@ use shear_domain::{
 };
 use smallvec::SmallVec;
 
+use crate::crop::CropEdit;
+
 pub const MAX_ZOOM_THUMB_TILES: usize = 256;
 pub const MAX_TIMECODE_LEN: usize = 16;
 pub const MAX_SIZE_LIMIT_LEN: usize = 6;
@@ -478,6 +480,7 @@ pub struct EditSnapshot {
     pub pins: Vec<FrameIndex>,
     pub enabled_streams: Vec<StreamIndex>,
     pub merge_segments: bool,
+    pub crop: Option<CropEdit>,
 }
 
 impl EditSnapshot {
@@ -496,6 +499,7 @@ impl EditSnapshot {
             pins: Vec::new(),
             enabled_streams,
             merge_segments: true,
+            crop: None,
         }
     }
 
@@ -756,6 +760,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         }
     }
 
@@ -887,6 +892,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert!(!tiny.split_segment_at(0, FrameIndex(11)));
 
@@ -962,6 +968,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let mut stack = UndoStack::new(initial.clone(), 64);
 

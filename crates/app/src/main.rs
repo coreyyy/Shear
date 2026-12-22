@@ -85,7 +85,7 @@ use shear_win_platform::ipc::{
 };
 use shear_win_platform::taskbar::TaskbarProgress;
 
-use crate::crop::CropEdit;
+use crate::crop::{CropEdit, CropGrip};
 use crate::icons::{Glyph, icon, icon_tinted};
 use crate::player_bar::{PLAYER_BAR_HEIGHT, PlayerBar, player_preview_band};
 use crate::prefs::{UserPrefs, default_prefs_path, push_json_escaped_string};
@@ -1605,7 +1605,7 @@ fn format_crop(crop: Crop) -> String {
     let CropRect { width, height, .. } = crop.rect();
     match crop.aspect() {
         CropAspect::Free => format!("{width} × {height}"),
-        aspect => format!("{} · {width} × {height}", aspect.label()),
+        CropAspect::Ratio(ratio) => format!("{} · {width} × {height}", ratio.label()),
     }
 }
 
@@ -3527,6 +3527,7 @@ fn snapshot_has_unsaved_edits(
                 || cur.enabled_streams != base.enabled_streams
                 || cur.merge_segments != base.merge_segments
                 || cur.pins != base.pins
+                || cur.crop.and_then(|edit| edit.kept()) != base.crop.and_then(|edit| edit.kept())
         }
         _ => false,
     }
@@ -3580,6 +3581,8 @@ struct ActiveExport {
     job_idx: usize,
     total_jobs: usize,
     plan: ExportPlanFingerprint,
+    /// The crop edit behind the plan, which holds only the pixels it keeps.
+    crop: Option<CropEdit>,
     source_path: Option<PathBuf>,
     source_gen: JobGen,
     doc_revision: u64,
@@ -3638,6 +3641,7 @@ impl ActiveExport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReceiptId(u64);
 
+#[allow(clippy::large_enum_variant)]
 enum ExportReceipt {
     PlanMatched {
         id: ReceiptId,
@@ -4559,7 +4563,7 @@ struct ShearApp {
     /// Folder of the last finished export. Suggested outputs go here instead of beside the source.
     last_export_dir: Option<PathBuf>,
     export_rotation_cw: i32,
-    crop: Option<CropEdit>,
+    crop_grip: CropGrip,
     strip_metadata: bool,
     replace_existing: bool,
     merge_gen: JobGen,
@@ -4688,6 +4692,7 @@ impl ShearApp {
 
         cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() && view.has_active_pointer_drag() {
+                view.cancel_crop_drag();
                 view.finish_pointer_drags();
                 view.clear_pointer_hovers();
                 cx.notify();
@@ -4838,7 +4843,7 @@ impl ShearApp {
             user_chose_container: false,
             planned_export_path: None,
             export_rotation_cw: 0,
-            crop: None,
+            crop_grip: CropGrip::Away,
             strip_metadata: false,
             replace_existing: false,
             merge_gen: JobGen(0),
@@ -5623,7 +5628,7 @@ impl ShearApp {
         self.user_chose_transcode_codec = false;
         self.planned_export_path = None;
         self.export_rotation_cw = 0;
-        self.crop = None;
+        self.crop_grip = CropGrip::Away;
         self.inspector.close_export_controls();
         self.export_adjust_unfolded = false;
         self.strip_metadata = false;
@@ -6452,7 +6457,16 @@ impl ShearApp {
                     }
                     let snap = EditSnapshot::initial_for_media(&media.index);
                     self.clean_snapshot = Some(snap.clone());
-                    self.undo_stack = Some(UndoStack::new(snap.clone(), 128));
+                    match &mut self.undo_stack {
+                        // Only the crop can be edited before the full index is in.
+                        Some(stack) => stack.rewrite(|step| {
+                            *step = EditSnapshot {
+                                crop: step.crop,
+                                ..snap.clone()
+                            };
+                        }),
+                        None => self.undo_stack = Some(UndoStack::new(snap.clone(), 128)),
+                    }
                     if self.preview_audio_stream.is_none() {
                         self.preview_audio_stream = media.index.first_audio_stream();
                     }
@@ -6705,7 +6719,10 @@ impl ShearApp {
                     let plan = job.plan;
                     match &plan {
                         ExportPlanFingerprint::Edit { snapshot, .. } => {
-                            self.clean_snapshot = Some(snapshot.clone());
+                            self.clean_snapshot = Some(EditSnapshot {
+                                crop: job.crop,
+                                ..snapshot.clone()
+                            });
                         }
                         ExportPlanFingerprint::Merge { .. } => {
                             if let Some(queue) = &mut self.merge_queue {
@@ -8018,10 +8035,7 @@ impl ShearApp {
             0 | 90 | 180 | 270 => norm,
             _ => ((norm + 45) / 90 * 90) % 360,
         };
-        let quarter_turns = (snapped - self.export_rotation_cw).rem_euclid(360) / 90;
-        self.crop = self
-            .crop
-            .map(|edit| edit.turned_cw(quarter_turns.unsigned_abs()));
+        self.cancel_crop_drag();
         self.export_rotation_cw = snapped;
         if let Some(pb) = &self.playback {
             pb.send(PlaybackCommand::SetVideoRotate(snapped));
@@ -8246,17 +8260,23 @@ impl ShearApp {
         self.export_speed_audio = policy;
     }
 
-    fn shown_crop(&self) -> Option<CropEdit> {
-        self.crop.filter(|edit| {
+    fn saved_crop(&self) -> Option<CropEdit> {
+        self.undo_stack.as_ref()?.current().crop
+    }
+
+    fn shown_crop(&self) -> Option<Crop> {
+        let edit = self.saved_crop().filter(|edit| {
             edit.is_on()
                 && self.export_mode == ExportMode::Transcode
                 && self.merge_queue.is_none()
                 && self.current_has_enabled_video()
-        })
+        })?;
+        let dragged = self.crop_grip.dragged_crop();
+        Some(dragged.unwrap_or_else(|| edit.at(self.export_rotation_cw)))
     }
 
     fn applied_crop(&self) -> Option<CropRect> {
-        self.shown_crop()?.crop().region()
+        self.shown_crop()?.region()
     }
 
     fn export_picture_dims(&self) -> (u32, u32) {
@@ -8274,16 +8294,51 @@ impl ShearApp {
             && !self.has_active_pointer_drag()
     }
 
+    /// One undo step. It leaves the segments alone, so an export preview plays on and the receipt
+    /// of a replaced original stays.
+    fn push_crop(&mut self, edit: CropEdit) {
+        if let Some(stack) = &mut self.undo_stack {
+            let next = EditSnapshot {
+                crop: Some(edit),
+                ..stack.current().clone()
+            };
+            stack.push(next);
+        }
+    }
+
+    fn change_crop(&mut self, crop: Crop) {
+        let rotation_cw = self.export_rotation_cw;
+        let unchanged = self
+            .saved_crop()
+            .filter(|edit| edit.at(rotation_cw) == crop);
+        self.push_crop(unchanged.map_or_else(
+            || CropEdit::new(crop, rotation_cw),
+            |edit| edit.turned_on(true),
+        ));
+    }
+
     fn set_crop_aspect(&mut self, aspect: Option<CropAspect>) {
         if !self.can_change_crop() {
             return;
         }
-        self.crop = match (self.crop, aspect) {
-            (Some(edit), Some(aspect)) => Some(edit.with_aspect(aspect)),
-            (Some(edit), None) => Some(edit.turned_on(false)),
-            (None, Some(aspect)) => Crop::new(self.rotated_video_dims(), aspect).map(CropEdit::new),
-            (None, None) => None,
-        };
+        match (self.saved_crop(), aspect) {
+            (Some(edit), Some(aspect)) => {
+                let crop = edit.at(self.export_rotation_cw);
+                let comes_back = !edit.is_on() && crop.aspect() == aspect;
+                self.change_crop(if comes_back {
+                    crop
+                } else {
+                    crop.with_aspect(aspect)
+                });
+            }
+            (Some(edit), None) => self.push_crop(edit.turned_on(false)),
+            (None, Some(aspect)) => {
+                if let Some(crop) = Crop::new(self.rotated_video_dims(), aspect) {
+                    self.change_crop(crop);
+                }
+            }
+            (None, None) => {}
+        }
     }
 
     fn toggle_crop(&mut self, cx: &mut Context<Self>) {
@@ -8299,8 +8354,8 @@ impl ShearApp {
         }
         self.stop_preview_mode();
         self.set_export_mode(ExportMode::Transcode);
-        match self.crop {
-            Some(edit) => self.crop = Some(edit.turned_on(true)),
+        match self.saved_crop() {
+            Some(edit) => self.push_crop(edit.turned_on(true)),
             None => self.set_crop_aspect(Some(CropAspect::Free)),
         }
         self.set_inspector_open(true);
@@ -8320,14 +8375,14 @@ impl ShearApp {
     fn sync_crop_overlay(&mut self) {
         let editable = self.crop_is_editable();
         if !editable {
-            self.release_crop();
+            self.cancel_crop_drag();
         }
-        let overlay = self.shown_crop().map(|edit| CropOverlay {
-            crop: edit.crop(),
+        let overlay = self.shown_crop().map(|crop| CropOverlay {
+            crop,
             style: if editable {
                 CropOverlayStyle::Editing {
                     scale: f64::from(self.stage_scale),
-                    dragging: edit.is_dragging(),
+                    dragging: self.crop_grip.dragged_crop().is_some(),
                 }
             } else {
                 CropOverlayStyle::Result
@@ -8354,9 +8409,8 @@ impl ShearApp {
         let stage = self.crop_stage();
         self.crop_is_editable()
             && self
-                .crop
-                .as_mut()
-                .is_some_and(|edit| edit.press(position, &stage))
+                .shown_crop()
+                .is_some_and(|crop| self.crop_grip.press(crop, position, &stage))
     }
 
     fn crop_pointer_moved(&mut self, position: gpui::Point<Pixels>) -> bool {
@@ -8365,16 +8419,15 @@ impl ShearApp {
         }
         let stage = self.crop_stage();
         let playing = !self.is_paused;
-        let pointer_busy = self.has_active_pointer_drag();
-        let Some(edit) = &mut self.crop else {
-            return false;
-        };
-        if !edit.is_held() {
-            return !pointer_busy && edit.hover(position, &stage);
+        if !self.crop_grip.is_held() {
+            return !self.has_active_pointer_drag()
+                && self
+                    .shown_crop()
+                    .is_some_and(|crop| self.crop_grip.hover(crop, position, &stage));
         }
-        let was_dragging = edit.is_dragging();
-        let changed = edit.drag_to(position, &stage, playing);
-        if playing && edit.is_dragging() && !was_dragging {
+        let was_dragging = self.crop_grip.dragged_crop().is_some();
+        let changed = self.crop_grip.drag_to(position, &stage, playing);
+        if playing && !was_dragging && self.crop_grip.dragged_crop().is_some() {
             // During playback mpv redraws the box only with the next video frame, so it would
             // trail the pointer.
             self.set_playing(false);
@@ -8384,13 +8437,16 @@ impl ShearApp {
     }
 
     fn release_crop(&mut self) {
-        let resume = self.crop.as_mut().is_some_and(CropEdit::release);
-        self.resume_after_crop_drag(resume);
+        if let Some((crop, was_playing)) = self.crop_grip.release() {
+            self.change_crop(crop);
+            self.resume_after_crop_drag(was_playing);
+        }
     }
 
     fn cancel_crop_drag(&mut self) {
-        let resume = self.crop.as_mut().is_some_and(CropEdit::cancel);
-        self.resume_after_crop_drag(resume);
+        if let Some((_, was_playing)) = self.crop_grip.release() {
+            self.resume_after_crop_drag(was_playing);
+        }
     }
 
     fn resume_after_crop_drag(&mut self, resume: bool) {
@@ -8536,8 +8592,10 @@ impl ShearApp {
         mut snapshot: EditSnapshot,
         destination: PathBuf,
     ) -> ExportPlanFingerprint {
-        // Selection changes neither the encoded frames nor the output order.
+        // Selection changes neither the encoded frames nor the output order. The crop that applies
+        // is a field of its own.
         snapshot.active_segment = 0;
+        snapshot.crop = None;
         ExportPlanFingerprint::Edit {
             source: source.to_path_buf(),
             snapshot,
@@ -8785,7 +8843,7 @@ impl ShearApp {
         match &self.merge_queue {
             Some(queue) if !self.merge_queue_locked() => (queue.can_undo(), queue.can_redo()),
             Some(_) => (false, false),
-            None if self.replacing_source() => (false, false),
+            None if self.replacing_source() || self.indexing_busy => (false, false),
             None => self
                 .undo_stack
                 .as_ref()
@@ -8830,16 +8888,23 @@ impl ShearApp {
     fn step_history(&mut self, step: fn(&mut UndoStack<EditSnapshot>) -> Option<&EditSnapshot>) {
         let blocked = self.edits_blocked();
         let had_video = self.current_has_enabled_video();
-        if self
+        let Some(stack) = self
             .undo_stack
             .as_mut()
             .and_then(|s| editable_history(s, blocked))
-            .and_then(step)
-            .is_none()
-        {
+        else {
             return;
-        }
-        if self.media.is_some() {
+        };
+        let before = stack.current().clone();
+        let Some(after) = step(stack) else {
+            return;
+        };
+        let only_the_crop = *after
+            == EditSnapshot {
+                crop: after.crop,
+                ..before
+            };
+        if self.media.is_some() && !only_the_crop {
             self.doc_revision += 1;
             self.document_edited_status();
         }
@@ -9086,6 +9151,7 @@ impl ShearApp {
             job_idx: 0,
             total_jobs,
             plan,
+            crop: self.saved_crop(),
             source_path: self.current_path.clone(),
             source_gen: self.job_gen,
             doc_revision: self.doc_revision,
@@ -10694,7 +10760,7 @@ impl ShearApp {
             || self.timecode_drag_selecting
             || self.seg_drag.is_some()
             || self.inspector_scrollbar_drag.is_some()
-            || self.crop.is_some_and(|edit| edit.is_held())
+            || self.crop_grip.is_held()
             || self
                 .merge_queue
                 .as_ref()
@@ -15825,7 +15891,7 @@ impl ShearApp {
         let active_speed = self.export_speed;
         let active_speed_audio = self.export_speed_audio;
         let active_rotation = self.export_rotation_cw;
-        let active_crop = self.shown_crop().map(|edit| edit.crop());
+        let active_crop = self.shown_crop();
         let strip_meta = self.strip_metadata;
         let show_speed_audio = active_mode == ExportMode::Lossless
             && !active_speed.is_default()
@@ -16563,7 +16629,7 @@ impl ShearApp {
                             |cx| {
                                 let choices =
                                     std::iter::once(SegChoice::new(None, "Off"))
-                                        .chain(CropAspect::ALL.map(|aspect| {
+                                        .chain(CropAspect::PRESETS.map(|aspect| {
                                             SegChoice::new(Some(aspect), aspect.label())
                                         }))
                                         .collect();
@@ -20219,10 +20285,11 @@ impl Render for ShearApp {
         let drop_ring = theme.ring;
         let drop_bg = theme.surface_raised;
 
-        let stage_cursor = self
-            .crop
-            .filter(|_| self.crop_is_editable())
-            .map_or(gpui::CursorStyle::PointingHand, |edit| edit.cursor());
+        let stage_cursor = if self.crop_is_editable() {
+            self.crop_grip.cursor()
+        } else {
+            gpui::CursorStyle::PointingHand
+        };
         // Only the inactive HWND variants may draw GPUI content inside the stage.
         let video_stage = div()
             .id("video-stage")
@@ -20245,7 +20312,7 @@ impl Render for ShearApp {
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, ev: &MouseUpEvent, window, cx| {
-                            if this.crop.as_mut().is_some_and(CropEdit::take_click) {
+                            if this.crop_grip.take_click() {
                                 this.stage_clicked(ev.click_count, window, cx);
                                 cx.notify();
                             }
@@ -20775,7 +20842,8 @@ impl Render for ShearApp {
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
-                    let had_drag = this.has_active_pointer_drag();
+                    // The release of a crop drag still arrives from outside the window.
+                    let had_drag = this.has_active_pointer_drag() && !this.crop_grip.is_held();
                     if had_drag {
                         this.finish_pointer_drags();
                     }
@@ -22274,6 +22342,7 @@ mod tests {
             pins: vec![FrameIndex(120)],
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
 
         let clip_items = build_context_menu_items(
@@ -22418,6 +22487,7 @@ mod tests {
             pins: vec![FrameIndex(60), FrameIndex(150), FrameIndex(260)],
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
 
         // Pin at 60 overlaps left clip [0, 80) -> cannot trim active start to 60, cannot trim end to 60 (< 100).
@@ -22610,6 +22680,7 @@ mod tests {
                 pins: Vec::new(),
                 enabled_streams: vec![StreamIndex(0)],
                 merge_segments: true,
+                crop: None,
             };
             snap.resolve_kept(&idx)
         };
@@ -22637,6 +22708,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let mut stack = UndoStack::new(initial.clone(), 64);
         let mut clean = Some(initial.clone());
@@ -24539,6 +24611,7 @@ mod tests {
                 pins: Vec::new(),
                 enabled_streams: vec![StreamIndex(0)],
                 merge_segments: true,
+                crop: None,
             };
             snap.resolve_kept(&idx)
         };
@@ -24599,6 +24672,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         }
         .resolve_kept(&leading_idx);
         let (start_shifted, end_shifted, pre_roll_sec, tail_sec) =
@@ -24652,6 +24726,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         }
         .resolve_kept(&zero_ms_leading_idx);
         let (zero_start_shifted, zero_end_shifted, zero_pre_roll, zero_tail) =
@@ -24912,6 +24987,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(compute_aligned_segment_range(&idx, &exact, 0), None);
 
@@ -24921,6 +24997,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let aligned = compute_aligned_segment_range(&idx, &shifted, 0).expect("should align");
         assert_eq!(aligned.start(), FrameIndex(30));
@@ -24935,6 +25012,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let aligned_partial =
             compute_aligned_segment_range(&idx, &neighbor_blocked, 1).expect("end should align");
@@ -26270,6 +26348,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(compute_all_aligned_segments(&idx, &exact), None);
 
@@ -26282,6 +26361,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let updates = compute_all_aligned_segments(&idx, &multi).expect("both should align");
         assert_eq!(updates.len(), 2);
@@ -26302,6 +26382,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let sub_gop_ba = EditSnapshot {
             segments: vec![
@@ -26312,6 +26393,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(compute_all_aligned_segments(&idx, &sub_gop_ab), None);
         assert_eq!(compute_all_aligned_segments(&idx, &sub_gop_ba), None);
@@ -26325,6 +26407,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let partial_ba = EditSnapshot {
             segments: vec![
@@ -26335,6 +26418,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         let res_ab = compute_all_aligned_segments(&idx, &partial_ab).expect("outer edges align");
         let res_ba = compute_all_aligned_segments(&idx, &partial_ba).expect("outer edges align");
@@ -26374,6 +26458,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(nudge_segment_boundary(&full, 0, true, -1, 100), None);
         assert_eq!(
@@ -26394,6 +26479,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(nudge_segment_boundary(&one_frame, 0, true, 1, 100), None);
         assert_eq!(nudge_segment_boundary(&one_frame, 0, false, -1, 100), None);
@@ -26419,6 +26505,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(nudge_segment_boundary(&multi, 1, true, -1, 100), None);
         assert_eq!(
@@ -26444,6 +26531,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(
             nudge_segment_boundary(&touching_right, 1, false, 1, 100),
@@ -26465,6 +26553,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0), StreamIndex(1)],
             merge_segments: false,
+            crop: None,
         }
     }
 
@@ -27473,6 +27562,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         assert_eq!(
             set_segment_boundary_from_playhead(&snap, 1, true, FrameIndex(15), 100),
@@ -35826,6 +35916,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
 
         app.update(cx, |a, cx| {
@@ -35858,6 +35949,7 @@ mod tests {
             pins: Vec::new(),
             enabled_streams: vec![StreamIndex(0)],
             merge_segments: true,
+            crop: None,
         };
         app.update(cx, |a, cx| {
             a.undo_stack = Some(UndoStack::new(full_snap.clone(), 64));
@@ -36319,6 +36411,7 @@ mod tests {
                     pins: vec![FrameIndex(178)],
                     enabled_streams: vec![StreamIndex(0)],
                     merge_segments: true,
+                    crop: None,
                 },
                 64,
             ));
@@ -37553,7 +37646,8 @@ mod tests {
 
     fn crop_size(app: &gpui::Entity<ShearApp>, cx: &gpui::VisualTestContext) -> Option<(u32, u32)> {
         app.read_with(cx, |a, _| {
-            let rect = a.crop.filter(CropEdit::is_on)?.crop().rect();
+            let edit = a.saved_crop().filter(CropEdit::is_on)?;
+            let rect = edit.at(a.export_rotation_cw).rect();
             Some((rect.width, rect.height))
         })
     }
@@ -37627,21 +37721,21 @@ mod tests {
         });
         for sz in [size(px(960.0), px(640.0)), size(px(1280.0), px(800.0))] {
             cx.simulate_resize(sz);
-            for aspect in CropAspect::ALL {
+            for aspect in CropAspect::PRESETS {
                 app.update(cx, |a, cx| {
                     a.export_adjust_unfolded = true;
                     a.inspector.export_open_row = Some(SheetRow::Crop);
                     cx.notify();
                 });
                 set_crop(&app, cx, Some(aspect));
-                for (idx, label) in std::iter::once("Off")
-                    .chain(CropAspect::ALL.map(CropAspect::label))
+                for (idx, label) in std::iter::once("Off".to_owned())
+                    .chain(CropAspect::PRESETS.map(CropAspect::label))
                     .enumerate()
                 {
                     let sel: &'static str = Box::leak(format!("tc-crop-{idx}").into_boxed_str());
                     let shown = cx.debug_bounds(sel).unwrap().size.width - px(2.0);
                     let needed =
-                        shape_text_width(cx, label, &sans, px(Theme::TEXT_XS), FontWeight::MEDIUM);
+                        shape_text_width(cx, &label, &sans, px(Theme::TEXT_XS), FontWeight::MEDIUM);
                     assert!(needed <= shown + px(0.5), "{sz:?}: {label} clipped");
                 }
 
@@ -37650,7 +37744,7 @@ mod tests {
                     cx.notify();
                 });
                 cx.run_until_parked();
-                let value = app.read_with(cx, |a, _| format_crop(a.crop.unwrap().crop()));
+                let value = app.read_with(cx, |a, _| format_crop(a.shown_crop().unwrap()));
                 let sel: &'static str = Box::leak(format!("tc-crop-row:{value}").into_boxed_str());
                 let shown = cx.debug_bounds(sel).unwrap().size.width;
                 let needed =
@@ -37718,7 +37812,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(crop_size(&app, cx), None);
 
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         app.update(cx, |a, cx| {
             a.set_export_mode(ExportMode::Lossless);
             cx.notify();
@@ -37750,8 +37844,7 @@ mod tests {
         let (app, cx) = crop_editor(cx);
         let shown = |cx: &mut gpui::VisualTestContext| {
             app.read_with(cx, |a, _| {
-                a.shown_crop()
-                    .map(|edit| (edit.crop().aspect(), edit.crop().rect()))
+                a.shown_crop().map(|crop| (crop.aspect(), crop.rect()))
             })
         };
         let press_c = |cx: &mut gpui::VisualTestContext| {
@@ -37764,12 +37857,12 @@ mod tests {
             width: 720,
             height: 720,
         };
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.6, 0.5));
         cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
         cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
         cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
-        let placed = Some((CropAspect::Square, at(408, 0)));
+        let placed = Some((CropAspect::SQUARE, at(408, 0)));
         assert_eq!(shown(cx), placed);
 
         press_c(cx);
@@ -37784,7 +37877,7 @@ mod tests {
 
         set_crop(&app, cx, None);
         assert_eq!(shown(cx), None);
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         assert_eq!(shown(cx), placed, "so does its own shape");
         set_crop(&app, cx, None);
         set_crop(&app, cx, Some(CropAspect::Free));
@@ -37798,7 +37891,7 @@ mod tests {
 
         press_c(cx);
         assert!(app.update(cx, |a, _| a.open_media(other)));
-        assert!(app.read_with(cx, |a, _| a.crop.is_none()));
+        assert!(app.read_with(cx, |a, _| a.saved_crop().is_none()));
     }
 
     #[gpui::test]
@@ -37819,7 +37912,7 @@ mod tests {
         };
         set_crop(&app, cx, Some(CropAspect::Free));
         assert_eq!(submitted(cx), (None, (1280, 720)), "the whole picture");
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         assert_eq!(submitted(cx), (Some(SQUARE_CROP), (720, 720)));
 
         for set_aside in ["lossless", "no video", "merge"] {
@@ -37862,7 +37955,7 @@ mod tests {
         let [other] = empty_clips(dir.path(), ["other.mp4"]);
         let (app, cx) = crop_editor(cx);
         let rect = |cx: &mut gpui::VisualTestContext| {
-            app.read_with(cx, |a, _| a.crop.unwrap().crop().rect())
+            app.read_with(cx, |a, _| a.shown_crop().unwrap().rect())
         };
         set_crop(&app, cx, Some(CropAspect::Free));
         let (from, to) = (on_picture(cx, 0.0, 0.5), on_picture(cx, 0.25, 0.5));
@@ -37885,6 +37978,260 @@ mod tests {
 
         assert!(app.update(cx, |a, _| a.open_media(other)));
         assert_eq!(crop_size(&app, cx), None);
+    }
+
+    fn drag_crop(
+        cx: &mut gpui::VisualTestContext,
+        from: gpui::Point<Pixels>,
+        to: gpui::Point<Pixels>,
+    ) {
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
+    /// What Undo and Redo step through: the first segment and the crop.
+    fn history_state(
+        app: &gpui::Entity<ShearApp>,
+        cx: &gpui::VisualTestContext,
+    ) -> (usize, usize, Option<String>) {
+        app.read_with(cx, |a, _| {
+            let snap = a.effective_snapshot().unwrap();
+            let seg = &snap.segments[0];
+            (seg.start.0, seg.end.0, a.shown_crop().map(format_crop))
+        })
+    }
+
+    #[gpui::test]
+    fn crop_steps_undo_and_redo_in_order_among_trim_edits(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let mut states = vec![history_state(&app, cx)];
+        for step in 0..7 {
+            match step {
+                0 => set_crop(&app, cx, Some(CropAspect::Free)),
+                1 | 4 => cx.simulate_keystrokes(if step == 1 { "i" } else { "o" }),
+                2 => set_crop(&app, cx, Some(CropAspect::SQUARE)),
+                3 => {
+                    let (from, to) = (on_picture(cx, 0.78, 0.99), on_picture(cx, 0.6, 0.7));
+                    drag_crop(cx, from, to);
+                }
+                _ => cx.simulate_keystrokes("c"),
+            }
+            cx.run_until_parked();
+            let state = history_state(&app, cx);
+            assert_ne!(Some(&state), states.last(), "step {step} changes something");
+            states.push(state);
+        }
+        assert_eq!(states[4].2, states[5].2, "a trim leaves the crop alone");
+        assert_eq!(states[6].2, None, "C turned it off");
+        assert_eq!(states[7], states[5], "and on again where it was");
+
+        for (step, state) in states.iter().enumerate().rev().skip(1) {
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(&history_state(&app, cx), state, "undo to {step}");
+        }
+        for (step, state) in states.iter().enumerate().skip(1) {
+            cx.simulate_keystrokes("ctrl-y");
+            assert_eq!(&history_state(&app, cx), state, "redo to {step}");
+        }
+        assert_eq!(app.read_with(cx, |a, _| a.history_steps()), (true, false));
+    }
+
+    #[gpui::test]
+    fn a_crop_drag_is_one_step_only_when_released(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        let placed = history_state(&app, cx);
+        let left = |cx: &mut gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| a.shown_crop().unwrap().rect().x)
+        };
+        let none = gpui::Modifiers::default();
+        let (from, to) = (on_picture(cx, 0.5, 0.5), on_picture(cx, 0.625, 0.5));
+        let outside = point(px(-20.0), from.y);
+        for ending in ["escape", "export preview", "another window", "rotation"] {
+            cx.simulate_mouse_down(from, MouseButton::Left, none);
+            cx.simulate_mouse_move(to, MouseButton::Left, none);
+            assert_eq!(left(cx), 440);
+            cx.simulate_keystrokes("ctrl-z");
+            assert_eq!(left(cx), 440, "undo waits for the drag");
+            match ending {
+                "escape" => cx.simulate_keystrokes("escape"),
+                "export preview" => cx.simulate_keystrokes("p"),
+                "another window" => cx.deactivate_window(),
+                _ => app.update(cx, |a, _| a.set_export_rotation(180)),
+            }
+            cx.run_until_parked();
+            cx.simulate_mouse_up(to, MouseButton::Left, none);
+            app.update(cx, |a, _| {
+                assert!(!a.has_active_pointer_drag(), "{ending}");
+                a.stop_preview_mode();
+                a.set_export_rotation(0);
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            assert_eq!(history_state(&app, cx), placed, "{ending}");
+        }
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(
+            history_state(&app, cx).2,
+            None,
+            "no cancelled drag is a step"
+        );
+        cx.simulate_keystrokes("ctrl-y");
+
+        cx.simulate_mouse_down(from, MouseButton::Left, none);
+        cx.simulate_mouse_move(to, MouseButton::Left, none);
+        cx.simulate_mouse_move(outside, MouseButton::Left, none);
+        let back = on_picture(cx, 0.4, 0.5);
+        cx.simulate_mouse_move(back, MouseButton::Left, none);
+        assert_eq!(left(cx), 152, "leaving the window keeps hold of the box");
+        cx.simulate_mouse_move(outside, MouseButton::Left, none);
+        cx.simulate_mouse_up(outside, MouseButton::Left, none);
+        assert!(app.read_with(cx, |a, _| !a.has_active_pointer_drag()));
+        assert_eq!(left(cx), 152, "letting go out there keeps the drag");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(history_state(&app, cx), placed);
+    }
+
+    #[gpui::test]
+    fn turning_the_picture_back_brings_the_exact_box_back(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        set_crop(&app, cx, Some(CropAspect::TALL));
+        let (from, to) = (on_picture(cx, 0.65, 0.99), on_picture(cx, 0.5, 0.6));
+        drag_crop(cx, from, to);
+        let shown =
+            |cx: &mut gpui::VisualTestContext| app.read_with(cx, |a, _| a.shown_crop().unwrap());
+        let turn = |cx: &mut gpui::VisualTestContext, deg| {
+            app.update(cx, |a, _| a.set_export_rotation(deg));
+        };
+        let placed = shown(cx);
+        assert_ne!(placed.rect().height, 720);
+        turn(cx, 90);
+        assert_eq!(
+            shown(cx).rect().height,
+            1280,
+            "still 9:16, on the turned picture"
+        );
+        turn(cx, 0);
+        assert_eq!(shown(cx), placed);
+
+        turn(cx, 90);
+        cx.simulate_keystrokes("c");
+        cx.simulate_keystrokes("c");
+        turn(cx, 0);
+        assert_eq!(
+            shown(cx),
+            placed,
+            "turning the crop off and on keeps it too"
+        );
+        for _ in 0..2 {
+            cx.simulate_keystrokes("ctrl-z");
+        }
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(shown(cx).rect().height, 720, "no turn was a step");
+    }
+
+    #[gpui::test]
+    fn a_crop_made_while_indexing_survives_the_full_index(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        let (tx, rx) = mpsc::channel();
+        app.update(cx, |a, _| {
+            a.index_rx = rx;
+            let media = a.media.clone().unwrap();
+            let fresh = EditSnapshot::initial_for_media(&media.index);
+            a.undo_stack = Some(UndoStack::new(fresh, 128));
+            a.indexing_busy = true;
+        });
+        set_crop(&app, cx, Some(CropAspect::Free));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        assert_eq!(
+            app.read_with(cx, |a, _| a.history_steps()),
+            (false, false),
+            "Undo waits for the index"
+        );
+        app.update(cx, |a, cx| {
+            tx.send(IndexEvent::FullReady {
+                job_gen: a.job_gen,
+                media: a.media.clone().unwrap(),
+            })
+            .unwrap();
+            a.poll_actors();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| !a.indexing_busy && edited(a)));
+        assert_eq!(crop_size(&app, cx), Some((720, 720)));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(crop_size(&app, cx), Some((1280, 720)));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(crop_size(&app, cx), None);
+        assert!(!app.read_with(cx, |a, _| edited(a)));
+    }
+
+    #[gpui::test]
+    fn only_a_crop_that_cuts_something_is_unsaved_work(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        app.update(cx, |a, _| a.clean_snapshot = a.effective_snapshot());
+        let edited = |cx: &mut gpui::VisualTestContext| app.read_with(cx, |a, _| edited(a));
+        cx.simulate_keystrokes("c");
+        assert_eq!(crop_size(&app, cx), Some((1280, 720)));
+        assert!(!edited(cx), "the whole picture");
+        cx.simulate_keystrokes("c");
+        assert!(!edited(cx), "off again");
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        assert!(edited(cx));
+        app.update(cx, |a, _| a.set_export_rotation(90));
+        assert!(edited(cx));
+        cx.simulate_keystrokes("c");
+        assert!(!edited(cx), "a crop that is off");
+        cx.simulate_keystrokes("c");
+
+        app.update(cx, |a, _| {
+            a.planned_export_path = Some("copy.mp4".into());
+            let (tx, _) = simulate_export(a, false);
+            tx.send(export_done("copy.mp4", false)).unwrap();
+            a.poll_actors();
+            assert!(a.active_receipt().is_some());
+        });
+        assert!(!edited(cx), "the export saved it");
+        set_crop(&app, cx, Some(CropAspect::Free));
+        assert_eq!(crop_size(&app, cx), Some((720, 720)));
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_some()));
+        assert!(!edited(cx), "the same pixels under another name");
+        app.update(cx, |a, _| a.set_export_rotation(0));
+        assert!(!edited(cx), "turning the picture is no edit");
+        app.update(cx, |a, _| a.set_export_rotation(90));
+        set_crop(&app, cx, Some(CropAspect::WIDE));
+        assert!(edited(cx));
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_none()));
+        cx.simulate_keystrokes("ctrl-z");
+        assert!(!edited(cx));
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_some()));
+    }
+
+    #[gpui::test]
+    fn a_crop_step_keeps_the_export_preview_and_a_replaced_receipt(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = crop_editor(cx);
+        app.update(cx, |a, _| {
+            a.last_exported = Some(ExportReceipt::ReplacedSource {
+                id: ReceiptId(1),
+                source: "clip.mp4".into(),
+                doc_revision: a.doc_revision,
+                output: "clip.mp4".into(),
+                status_line: "Replaced original".to_owned(),
+            });
+            a.start_preview_mode(PreviewMode::ExportAll);
+        });
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
+        assert_eq!(crop_size(&app, cx), Some((720, 720)));
+        assert!(app.read_with(cx, |a, _| a.preview_mode.is_some()));
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_some()));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(crop_size(&app, cx), None);
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_some()));
+        cx.simulate_keystrokes("m");
+        assert!(app.read_with(cx, |a, _| a.active_receipt().is_none()));
     }
 
     #[gpui::test]
@@ -37916,7 +38263,7 @@ mod tests {
         assert!(sheet_shows(cx, "tc-res-row", "480p"));
         assert!(planned_name(cx).contains("480p"));
 
-        set_crop(&app, cx, Some(CropAspect::Wide));
+        set_crop(&app, cx, Some(CropAspect::WIDE));
         set_crop(&app, cx, Some(CropAspect::Free));
         let (from, to) = (on_picture(cx, 0.999, 0.5), on_picture(cx, 0.05, 0.5));
         cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
@@ -37930,9 +38277,9 @@ mod tests {
     #[gpui::test]
     fn a_press_on_the_crop_box_is_a_click_until_it_moves(cx: &mut gpui::TestAppContext) {
         let (app, cx) = crop_editor(cx);
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         let left = |cx: &mut gpui::VisualTestContext| {
-            app.read_with(cx, |a, _| a.crop.unwrap().crop().rect().x)
+            app.read_with(cx, |a, _| a.shown_crop().unwrap().rect().x)
         };
         let toggles = |cx: &mut gpui::VisualTestContext| {
             app.update(cx, |a, _| std::mem::take(&mut a.play_toggle_requests))
@@ -38012,7 +38359,7 @@ mod tests {
         let scale = app.read_with(cx, |a, _| f64::from(a.stage_scale));
         let editing = |dragging| Some(CropOverlayStyle::Editing { scale, dragging });
         assert_eq!(style(cx), None);
-        set_crop(&app, cx, Some(CropAspect::Square));
+        set_crop(&app, cx, Some(CropAspect::SQUARE));
         assert_eq!(style(cx), editing(false));
 
         cx.simulate_keystrokes("f");
@@ -38043,7 +38390,7 @@ mod tests {
         );
         let locked = crop_size(&app, cx);
         cx.simulate_keystrokes("c");
-        set_crop(&app, cx, Some(CropAspect::Wide));
+        set_crop(&app, cx, Some(CropAspect::WIDE));
         cx.simulate_mouse_down(to, MouseButton::Left, Default::default());
         cx.simulate_mouse_move(from, MouseButton::Left, Default::default());
         cx.simulate_mouse_up(from, MouseButton::Left, Default::default());
@@ -38081,7 +38428,7 @@ mod tests {
         app.update(cx, |a, _| {
             a.set_export_mode(ExportMode::Transcode);
             a.set_export_rotation(90);
-            a.set_crop_aspect(Some(CropAspect::Square));
+            a.set_crop_aspect(Some(CropAspect::SQUARE));
             a.start_export(dest.clone(), &[]);
             assert!(a.active_export.is_some(), "{}", a.status.line);
         });

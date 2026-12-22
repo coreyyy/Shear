@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn editing_dims_the_picture_outside_the_box_and_labels_its_size() {
-        let events = events(CropAspect::Square, STILL);
+        let events = events(CropAspect::SQUARE, STILL);
         let shade = events.lines().next().unwrap();
         assert!(shade.contains(SHADE), "{shade}");
         assert!(shade.contains(&BESIDE_THE_SQUARE.join(" ")), "{shade}");
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn the_result_is_black_outside_the_box_and_draws_nothing_else() {
-        let events = events(CropAspect::Square, CropOverlayStyle::Result);
+        let events = events(CropAspect::SQUARE, CropOverlayStyle::Result);
         assert_eq!(events.lines().count(), 1, "{events}");
         assert!(events.contains(r"\1c&H000000&\1a&H00&"), "opaque: {events}");
         assert!(events.contains(&BESIDE_THE_SQUARE.join(" ")), "{events}");
@@ -178,13 +178,13 @@ mod tests {
     #[test]
     fn the_grid_shows_only_while_dragging() {
         let grid = r"\1a&H90&";
-        assert!(!events(CropAspect::Square, STILL).contains(grid));
-        assert!(events(CropAspect::Square, DRAGGING).contains(grid));
+        assert!(!events(CropAspect::SQUARE, STILL).contains(grid));
+        assert!(events(CropAspect::SQUARE, DRAGGING).contains(grid));
     }
 
     #[test]
     fn nothing_is_drawn_before_the_picture_has_a_place() {
-        let crop = Crop::new(FRAME, CropAspect::Square).unwrap();
+        let crop = Crop::new(FRAME, CropAspect::SQUARE).unwrap();
         for style in [STILL, DRAGGING, CropOverlayStyle::Result] {
             let overlay = CropOverlay { crop, style };
             assert_eq!(overlay.ass_events(PictureArea::default()), "");

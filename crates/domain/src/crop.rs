@@ -1,43 +1,109 @@
 use crate::transcode::MIN_ENCODED_SIDE;
 
+/// A width to height from 1:4 to 4:1, in lowest terms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CropRatio {
+    width: u32,
+    height: u32,
+}
+
+impl CropRatio {
+    /// Reads a ratio as people write it, such as `21:9` or `2.39:1`, with up to two decimals.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (width, height) = text.split_once(':')?;
+        let (width, height) = (hundredths(width)?, hundredths(height)?);
+        let in_range = width > 0 && width.div_ceil(4) <= height && height.div_ceil(4) <= width;
+        in_range.then(|| {
+            let divisor = greatest_common_divisor(width, height);
+            Self {
+                width: width / divisor,
+                height: height / divisor,
+            }
+        })
+    }
+
+    #[must_use]
+    pub fn label(self) -> String {
+        let Self { width, height } = self;
+        let (long, short) = (width.max(height), width.min(height));
+        let written_as = |scale: u32| format!("{}:{}", width * scale, height * scale);
+        match (long, short) {
+            (7, 3) => written_as(3),
+            (8, 5) => written_as(2),
+            _ if long <= 10 || (long < 100 && 100 % short != 0) => written_as(1),
+            _ => {
+                let to_one = (f64::from(long) * 100.0 / f64::from(short)).round() / 100.0;
+                if width > height {
+                    format!("{to_one}:1")
+                } else {
+                    format!("1:{to_one}")
+                }
+            }
+        }
+    }
+}
+
+fn hundredths(text: &str) -> Option<u32> {
+    let (whole, decimals) = text.split_once('.').unwrap_or((text, "0"));
+    let is_number = |digits: &str| digits.bytes().all(|b| b.is_ascii_digit());
+    if decimals.len() > 2 || !is_number(whole) || !is_number(decimals) {
+        return None;
+    }
+    let decimals = decimals.parse::<u32>().ok()? * if decimals.len() == 1 { 10 } else { 1 };
+    whole
+        .parse::<u32>()
+        .ok()?
+        .checked_mul(100)?
+        .checked_add(decimals)
+}
+
+const fn greatest_common_divisor(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        greatest_common_divisor(b, a % b)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CropAspect {
     #[default]
     Free,
-    Wide,
-    Tall,
-    Square,
-    Portrait,
+    Ratio(CropRatio),
 }
 
 impl CropAspect {
-    pub const ALL: [Self; 5] = [
+    pub const WIDE: Self = Self::of(16, 9);
+    pub const TALL: Self = Self::of(9, 16);
+    pub const SQUARE: Self = Self::of(1, 1);
+    pub const PORTRAIT: Self = Self::of(4, 5);
+    pub const PRESETS: [Self; 5] = [
         Self::Free,
-        Self::Wide,
-        Self::Tall,
-        Self::Square,
-        Self::Portrait,
+        Self::WIDE,
+        Self::TALL,
+        Self::SQUARE,
+        Self::PORTRAIT,
     ];
 
-    const fn preset(self) -> (&'static str, Option<(u32, u32)>) {
+    const fn of(width: u32, height: u32) -> Self {
+        Self::Ratio(CropRatio { width, height })
+    }
+
+    #[must_use]
+    pub fn label(self) -> String {
         match self {
-            Self::Free => ("Free", None),
-            Self::Wide => ("16:9", Some((16, 9))),
-            Self::Tall => ("9:16", Some((9, 16))),
-            Self::Square => ("1:1", Some((1, 1))),
-            Self::Portrait => ("4:5", Some((4, 5))),
+            Self::Free => "Free".to_owned(),
+            Self::Ratio(ratio) => ratio.label(),
         }
     }
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        self.preset().0
-    }
-
-    #[must_use]
     pub fn ratio(self) -> Option<f64> {
-        let (width, height) = self.preset().1?;
-        Some(f64::from(width) / f64::from(height))
+        match self {
+            Self::Free => None,
+            Self::Ratio(CropRatio { width, height }) => Some(f64::from(width) / f64::from(height)),
+        }
     }
 }
 
@@ -165,7 +231,7 @@ impl Crop {
             }
         });
         let on_its_side = quarter_turns % 2 == 1;
-        if on_its_side && self.aspect != CropAspect::Square {
+        if on_its_side && self.aspect != CropAspect::SQUARE {
             turned.with_aspect(self.aspect)
         } else {
             turned
@@ -380,15 +446,65 @@ mod tests {
     }
 
     #[test]
+    fn a_ratio_reads_and_writes_as_people_do() {
+        for (typed, label) in [
+            ("16:9", "16:9"),
+            ("1920:1080", "16:9"),
+            ("4:5", "4:5"),
+            ("2:2", "1:1"),
+            ("21:9", "21:9"),
+            ("9:21", "9:21"),
+            ("16:10", "16:10"),
+            ("1.85:1", "1.85:1"),
+            ("2.39:1", "2.39:1"),
+            ("1:2.39", "1:2.39"),
+            ("2.4:1", "2.4:1"),
+            ("1:4", "1:4"),
+            ("4:1", "4:1"),
+            ("256:135", "1.9:1"),
+        ] {
+            let ratio = CropRatio::parse(typed).unwrap();
+            assert_eq!(ratio.label(), label, "{typed}");
+        }
+        let aspect = |typed| CropRatio::parse(typed).map(CropAspect::Ratio);
+        assert_eq!(aspect("1080:1350"), Some(CropAspect::PORTRAIT));
+        assert_eq!(aspect("0.8:1"), Some(CropAspect::PORTRAIT));
+        for refused in [
+            "",
+            ":",
+            "16",
+            "16:",
+            ":9",
+            "16x9",
+            "a:b",
+            "-16:9",
+            "+16:9",
+            "1.:1",
+            ".5:1",
+            "0:0",
+            "0:9",
+            "16:0",
+            "4.01:1",
+            "1:4.01",
+            "2.395:1",
+            "1.2.3:1",
+            "16:9:1",
+            "99999999999:1",
+        ] {
+            assert_eq!(CropRatio::parse(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
     fn a_new_box_is_the_largest_of_its_aspect_in_the_middle() {
         let at = |frame, aspect| Crop::new(frame, aspect).unwrap().rect();
         assert_eq!(at(FRAME, CropAspect::Free), rect(0, 0, 1920, 1080));
-        assert_eq!(at(FRAME, CropAspect::Wide), rect(0, 0, 1920, 1080));
-        assert_eq!(at(FRAME, CropAspect::Tall), rect(656, 0, 608, 1080));
-        assert_eq!(at(FRAME, CropAspect::Square), rect(420, 0, 1080, 1080));
-        assert_eq!(at(FRAME, CropAspect::Portrait), rect(528, 0, 864, 1080));
+        assert_eq!(at(FRAME, CropAspect::WIDE), rect(0, 0, 1920, 1080));
+        assert_eq!(at(FRAME, CropAspect::TALL), rect(656, 0, 608, 1080));
+        assert_eq!(at(FRAME, CropAspect::SQUARE), rect(420, 0, 1080, 1080));
+        assert_eq!(at(FRAME, CropAspect::PORTRAIT), rect(528, 0, 864, 1080));
         assert_eq!(
-            at((1080, 1920), CropAspect::Wide),
+            at((1080, 1920), CropAspect::WIDE),
             rect(0, 656, 1080, 608),
             "16:9 in a portrait picture"
         );
@@ -400,9 +516,9 @@ mod tests {
     #[test]
     fn a_box_over_the_whole_picture_crops_nothing() {
         assert_eq!(crop(CropAspect::Free).region(), None);
-        assert_eq!(crop(CropAspect::Wide).region(), None);
+        assert_eq!(crop(CropAspect::WIDE).region(), None);
         assert_eq!(
-            crop(CropAspect::Tall).region(),
+            crop(CropAspect::TALL).region(),
             Some(rect(656, 0, 608, 1080))
         );
         let odd = Crop::new((853, 481), CropAspect::Free).unwrap();
@@ -415,17 +531,17 @@ mod tests {
         let right = free_box().dragged(CropHandle::Move, (300.0, 0.0), AREA);
         assert_eq!(right.rect(), rect(1000, 200, 800, 600));
         assert_eq!(
-            right.with_aspect(CropAspect::Tall).rect(),
+            right.with_aspect(CropAspect::TALL).rect(),
             rect(1096, 0, 608, 1080),
             "centred on x = 1400"
         );
         assert_eq!(
-            right.with_aspect(CropAspect::Square).rect(),
+            right.with_aspect(CropAspect::SQUARE).rect(),
             rect(840, 0, 1080, 1080),
             "against the right side"
         );
         let freed = right
-            .with_aspect(CropAspect::Tall)
+            .with_aspect(CropAspect::TALL)
             .with_aspect(CropAspect::Free);
         assert_eq!(freed.rect(), rect(1096, 0, 608, 1080));
         assert_eq!(freed.aspect(), CropAspect::Free);
@@ -442,16 +558,16 @@ mod tests {
 
     #[test]
     fn turning_keeps_the_chosen_ratio() {
-        let small = crop(CropAspect::Tall)
+        let small = crop(CropAspect::TALL)
             .dragged(CropHandle::Corner(Edge::Far, Edge::Far), (-9e4, -9e4), AREA)
             .dragged(CropHandle::Move, (200.0, 100.0), AREA);
         assert_eq!(small.rect(), rect(1056, 200, 160, 284));
         assert_eq!(small.turned_cw(2).rect(), rect(704, 596, 160, 284));
         let turned = small.turned_cw(1);
-        assert_eq!(turned.aspect(), CropAspect::Tall);
+        assert_eq!(turned.aspect(), CropAspect::TALL);
         assert_eq!(turned.rect(), rect(0, 0, 1080, 1920));
 
-        let square = crop(CropAspect::Square).dragged(
+        let square = crop(CropAspect::SQUARE).dragged(
             CropHandle::Corner(Edge::Far, Edge::Far),
             (-200.0, -200.0),
             AREA,
@@ -521,7 +637,7 @@ mod tests {
 
     #[test]
     fn a_locked_corner_keeps_the_opposite_corner_and_the_ratio() {
-        let wide = crop(CropAspect::Wide);
+        let wide = crop(CropAspect::WIDE);
         let far = CropHandle::Corner(Edge::Far, Edge::Far);
         let sized = wide.dragged(far, (-160.0, -90.0), AREA);
         assert_eq!(sized.rect(), rect(0, 0, 1600, 900));
@@ -542,7 +658,7 @@ mod tests {
 
     #[test]
     fn a_locked_side_grows_the_other_axis_evenly() {
-        let square = crop(CropAspect::Square).dragged(
+        let square = crop(CropAspect::SQUARE).dragged(
             CropHandle::Corner(Edge::Far, Edge::Far),
             (-240.0, -240.0),
             AREA,
@@ -569,7 +685,7 @@ mod tests {
     fn no_operation_yields_an_odd_off_picture_undersized_or_misshapen_box() {
         let pulls = [-9e4, -333.3, -41.7, -7.0, 0.0, 13.9, 250.1, 9e4];
         for frame in [(1920, 1080), (1080, 1920), (3840, 2160), (853, 481)] {
-            for aspect in CropAspect::ALL {
+            for aspect in CropAspect::PRESETS {
                 let start = Crop::new(frame, aspect).unwrap();
                 let mut boxes = vec![start];
                 for handle in ALL_HANDLES {
@@ -621,7 +737,7 @@ mod tests {
         let far = CropHandle::Corner(Edge::Far, Edge::Far);
         let least = small.dragged(far, (-9e4, -9e4), actual_size((320, 120)));
         assert_eq!(least.rect(), rect(0, 0, 160, 120));
-        let tall = Crop::new((320, 240), CropAspect::Tall).unwrap();
+        let tall = Crop::new((320, 240), CropAspect::TALL).unwrap();
         assert_eq!(tall.rect(), rect(92, 0, 136, 240));
         assert_eq!(tall.dragged(far, (-9e4, -9e4), AREA).rect(), tall.rect());
     }
