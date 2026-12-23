@@ -2,7 +2,9 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
+use std::sync::OnceLock;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -52,10 +54,10 @@ impl Player {
     fn open() -> Option<Self> {
         let bin = media_dir().join("bin");
         let dll = bin.join("libmpv-2.dll");
-        if !dll.is_file() || !fixture("test_vfr_h264.mp4").is_file() {
+        if !dll.is_file() || clips().is_none() {
             assert!(
                 std::env::var("SHEAR_REQUIRE_GOLDEN_FIXTURES").as_deref() != Ok("1"),
-                "SHEAR_REQUIRE_GOLDEN_FIXTURES=1 but libmpv or the test clip is missing"
+                "SHEAR_REQUIRE_GOLDEN_FIXTURES=1 but libmpv or the ffmpeg CLI is missing"
             );
             return None;
         }
@@ -155,8 +157,25 @@ fn media_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local-media")
 }
 
-fn fixture(name: &str) -> PathBuf {
-    media_dir().join("fixtures").join(name)
+fn clips() -> Option<&'static [PathBuf; 2]> {
+    static CLIPS: OnceLock<Option<[PathBuf; 2]>> = OnceLock::new();
+    CLIPS
+        .get_or_init(|| {
+            let clips = ["seek_a.mp4", "seek_b.mkv"]
+                .map(|name| Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+            for clip in &clips {
+                let made = Command::new("ffmpeg")
+                    .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
+                    .arg("testsrc2=size=320x180:rate=30:duration=8")
+                    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                    .arg(clip)
+                    .status()
+                    .ok()?;
+                assert!(made.success(), "ffmpeg could not make {}", clip.display());
+            }
+            Some(clips)
+        })
+        .as_ref()
 }
 
 fn errors(events: &[PlaybackEvent]) -> Vec<&str> {
@@ -191,7 +210,7 @@ fn assert_seek_lands(player: &Player, job: u64, target: f64) {
 #[test]
 fn seek_sent_while_the_first_file_opens_lands() {
     let Some(player) = Player::open() else { return };
-    player.load(1, &fixture("test_vfr_h264.mp4"));
+    player.load(1, &clips().unwrap()[0]);
     player.seek(1, 1, 6.0);
     assert_seek_lands(&player, 1, 6.0);
 }
@@ -199,7 +218,7 @@ fn seek_sent_while_the_first_file_opens_lands() {
 #[test]
 fn seek_sent_while_another_file_replaces_the_open_one_lands() {
     let Some(player) = Player::open() else { return };
-    let clips = [fixture("test_vfr_h264.mp4"), fixture("test_hdr10_hevc.mkv")];
+    let clips = clips().unwrap();
     for round in 0..40 {
         let (replaced, wanted) = (2 * round + 1, 2 * round + 2);
         player.load(replaced, &clips[0]);
