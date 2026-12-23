@@ -49,6 +49,10 @@ pub enum PlaybackEvent {
         vo: String,
         hwdec: String,
     },
+    LoadFailed {
+        job_gen: JobGen,
+        reason: String,
+    },
     TimePos {
         job_gen: JobGen,
         pos_sec: f64,
@@ -86,9 +90,10 @@ mod win_actor {
     use std::time::Instant;
 
     use shear_media_sys::mpv::{
-        LoadedMpv, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
-        MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
-        MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_NONE, MpvEventProperty,
+        LoadedMpv, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
+        MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
+        MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
+        MPV_FORMAT_NONE, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
     };
 
     const OBS_TIME_POS: u64 = 1;
@@ -206,6 +211,16 @@ mod win_actor {
                     let _ = ready_tx.send(Ok(ctx as usize));
 
                     let mut current_gen = JobGen(0);
+                    // Events from a replaced file can arrive after the next `Load`, so only a
+                    // matching id says that the requested file is the open one.
+                    let mut requested_entry_id: Option<i64> = None;
+                    let mut started_entry_id: Option<i64> = None;
+                    let mut loaded_entry_id: Option<i64> = None;
+                    // Waits here until the requested file is loaded, since mpv refuses it before.
+                    let mut latest_seek: Option<(u64, f64, bool)> = None;
+                    // A file's first frame also raises PLAYBACK_RESTART, so a sent seek is only
+                    // pending once mpv says that it started.
+                    let mut sent_seek_seq: Option<u64> = None;
                     let mut pending_seek_seq: Option<u64> = None;
                     let mut pending_unload_ack: Option<(Sender<()>, Instant)> = None;
                     let mut base_speed: f64 = 1.0;
@@ -233,12 +248,12 @@ mod win_actor {
 
                     while running {
                         // Drain all queued commands, coalescing SeekFastPts/SeekExactPts to latest-wins.
-                        let mut latest_seek: Option<(JobGen, u64, f64, bool)> = None;
                         while let Ok(cmd) = cmd_rx.try_recv() {
                             match cmd {
                                 PlaybackCommand::Load { job_gen, path } => {
                                     current_gen = job_gen;
                                     latest_seek = None;
+                                    sent_seek_seq = None;
                                     pending_seek_seq = None;
                                     pending_unload_ack = None;
                                     last_fast_seek_pts = None;
@@ -256,6 +271,9 @@ mod win_actor {
                                     {
                                         let _ = ev_tx.send(PlaybackEvent::Error(e));
                                     }
+                                    requested_entry_id = api_bg
+                                        .get_string(ctx, "playlist/0/id")
+                                        .and_then(|id| id.parse().ok());
                                 }
                                 PlaybackCommand::Play => {
                                     last_fast_seek_pts = None;
@@ -282,7 +300,7 @@ mod win_actor {
                                             base_speed,
                                             &mut shuttle_modified,
                                         );
-                                        latest_seek = Some((job_gen, seq, pts_sec, false));
+                                        latest_seek = Some((seq, pts_sec, false));
                                     }
                                 }
                                 PlaybackCommand::SeekExactPts {
@@ -296,7 +314,7 @@ mod win_actor {
                                             base_speed,
                                             &mut shuttle_modified,
                                         );
-                                        latest_seek = Some((job_gen, seq, pts_sec, true));
+                                        latest_seek = Some((seq, pts_sec, true));
                                     }
                                 }
                                 PlaybackCommand::SetAudioTrack(aid) => {
@@ -397,7 +415,9 @@ mod win_actor {
                                     }
                                 }
                                 PlaybackCommand::Unload { ack } => {
+                                    requested_entry_id = None;
                                     latest_seek = None;
+                                    sent_seek_seq = None;
                                     pending_seek_seq = None;
                                     last_fast_seek_pts = None;
                                     restore_from_shuttle(ctx, base_speed, &mut shuttle_modified);
@@ -426,8 +446,9 @@ mod win_actor {
                             break;
                         }
 
-                        if let Some((job_gen, seq, pts_sec, exact)) = latest_seek
-                            && job_gen == current_gen
+                        if loaded_entry_id.is_some()
+                            && loaded_entry_id == requested_entry_id
+                            && let Some((seq, pts_sec, exact)) = latest_seek.take()
                         {
                             let skip_dup = !exact
                                 && last_fast_seek_pts
@@ -441,7 +462,7 @@ mod win_actor {
                                     last_fast_seek_pts = Some(pts_sec);
                                     "absolute+keyframes"
                                 };
-                                pending_seek_seq = Some(seq);
+                                sent_seek_seq = Some(seq);
                                 if let Err(e) = api_bg.command_strs(ctx, &["seek", &ts, mode]) {
                                     let _ = ev_tx.send(PlaybackEvent::Error(e));
                                 }
@@ -472,7 +493,13 @@ mod win_actor {
                             match ev.event_id {
                                 MPV_EVENT_NONE => {}
                                 MPV_EVENT_SHUTDOWN => break,
-                                MPV_EVENT_FILE_LOADED => {
+                                MPV_EVENT_START_FILE if !ev.data.is_null() => {
+                                    // SAFETY: `ev.data` is `mpv_event_start_file` for START_FILE.
+                                    let start = unsafe { &*(ev.data.cast::<MpvEventStartFile>()) };
+                                    started_entry_id = Some(start.playlist_entry_id);
+                                }
+                                MPV_EVENT_FILE_LOADED if started_entry_id == requested_entry_id => {
+                                    loaded_entry_id = started_entry_id;
                                     if !shuttle_modified {
                                         apply_base_speed(ctx, base_speed);
                                     }
@@ -487,6 +514,9 @@ mod win_actor {
                                         vo,
                                         hwdec,
                                     });
+                                }
+                                MPV_EVENT_SEEK => {
+                                    pending_seek_seq = sent_seek_seq.take().or(pending_seek_seq);
                                 }
                                 MPV_EVENT_PLAYBACK_RESTART => {
                                     let vo =
@@ -510,9 +540,20 @@ mod win_actor {
                                         });
                                     }
                                 }
-                                MPV_EVENT_END_FILE => {
+                                MPV_EVENT_END_FILE if !ev.data.is_null() => {
+                                    loaded_entry_id = None;
                                     if pending_unload_ack.is_none() {
                                         let _ = ev_tx.send(PlaybackEvent::Eof);
+                                    }
+                                    // SAFETY: `ev.data` is `mpv_event_end_file` for END_FILE.
+                                    let end = unsafe { &*(ev.data.cast::<MpvEventEndFile>()) };
+                                    if end.reason == MPV_END_FILE_REASON_ERROR
+                                        && requested_entry_id == Some(end.playlist_entry_id)
+                                    {
+                                        let _ = ev_tx.send(PlaybackEvent::LoadFailed {
+                                            job_gen: current_gen,
+                                            reason: api_bg.error_text(end.error),
+                                        });
                                     }
                                 }
                                 MPV_EVENT_PROPERTY_CHANGE if !ev.data.is_null() => {

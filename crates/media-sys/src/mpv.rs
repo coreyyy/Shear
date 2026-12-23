@@ -17,6 +17,21 @@ pub struct MpvEventProperty {
     pub data: *mut c_void,
 }
 
+#[repr(C)]
+pub struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+/// The leading fields of `mpv_event_end_file`.
+#[repr(C)]
+pub struct MpvEventEndFile {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+}
+
+pub const MPV_END_FILE_REASON_ERROR: c_int = 4;
+
 pub const MPV_FORMAT_NONE: c_int = 0;
 pub const MPV_FORMAT_STRING: c_int = 1;
 pub const MPV_FORMAT_FLAG: c_int = 3;
@@ -25,6 +40,7 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
 pub const MPV_EVENT_SEEK: c_int = 20;
@@ -61,6 +77,7 @@ mod win_loader {
         pub observe_property: extern "C" fn(*mut c_void, u64, *const c_char, c_int) -> c_int,
         pub wait_event: extern "C" fn(*mut c_void, f64) -> *const MpvEvent,
         pub wakeup: extern "C" fn(*mut c_void),
+        pub error_string: extern "C" fn(c_int) -> *const c_char,
         pub free: extern "C" fn(*mut c_void),
         pub terminate_destroy: extern "C" fn(*mut c_void),
     }
@@ -116,6 +133,7 @@ mod win_loader {
                 let s_obs = sym("mpv_observe_property")?;
                 let s_wait = sym("mpv_wait_event")?;
                 let s_wake = sym("mpv_wakeup")?;
+                let s_err = sym("mpv_error_string")?;
                 let s_free = sym("mpv_free")?;
                 let s_destroy = sym("mpv_terminate_destroy")?;
 
@@ -166,6 +184,10 @@ mod win_loader {
                             extern "C" fn(*mut c_void, f64) -> *const MpvEvent,
                         >(s_wait),
                         wakeup: std::mem::transmute::<FarProc, extern "C" fn(*mut c_void)>(s_wake),
+                        error_string: std::mem::transmute::<
+                            FarProc,
+                            extern "C" fn(c_int) -> *const c_char,
+                        >(s_err),
                         free: std::mem::transmute::<FarProc, extern "C" fn(*mut c_void)>(s_free),
                         terminate_destroy: std::mem::transmute::<FarProc, extern "C" fn(*mut c_void)>(
                             s_destroy,
@@ -205,6 +227,13 @@ mod win_loader {
                 return Err(format!("mpv_command({args:?}) failed: {rc}"));
             }
             Ok(())
+        }
+
+        pub fn error_text(&self, code: c_int) -> String {
+            // SAFETY: `mpv_error_string` returns a static NUL-terminated string for every code.
+            unsafe { CStr::from_ptr((self.error_string)(code)) }
+                .to_string_lossy()
+                .into_owned()
         }
 
         pub fn get_string(&self, handle: *mut c_void, name: &str) -> Option<String> {
