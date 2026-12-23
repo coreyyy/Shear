@@ -91,9 +91,9 @@ mod win_actor {
 
     use shear_media_sys::mpv::{
         LoadedMpv, MPV_END_FILE_REASON_ERROR, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
-        MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN,
-        MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_NONE, MpvEventEndFile,
-        MpvEventProperty, MpvEventStartFile,
+        MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
+        MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
+        MPV_FORMAT_NONE, MpvEventEndFile, MpvEventProperty, MpvEventStartFile,
     };
 
     const OBS_TIME_POS: u64 = 1;
@@ -218,6 +218,9 @@ mod win_actor {
                     let mut loaded_entry_id: Option<i64> = None;
                     // Waits here until the requested file is loaded, since mpv refuses it before.
                     let mut latest_seek: Option<(u64, f64, bool)> = None;
+                    // A file's first frame also raises PLAYBACK_RESTART, so a sent seek is only
+                    // pending once mpv says that it started.
+                    let mut sent_seek_seq: Option<u64> = None;
                     let mut pending_seek_seq: Option<u64> = None;
                     let mut pending_unload_ack: Option<(Sender<()>, Instant)> = None;
                     let mut base_speed: f64 = 1.0;
@@ -250,6 +253,7 @@ mod win_actor {
                                 PlaybackCommand::Load { job_gen, path } => {
                                     current_gen = job_gen;
                                     latest_seek = None;
+                                    sent_seek_seq = None;
                                     pending_seek_seq = None;
                                     pending_unload_ack = None;
                                     last_fast_seek_pts = None;
@@ -413,6 +417,7 @@ mod win_actor {
                                 PlaybackCommand::Unload { ack } => {
                                     requested_entry_id = None;
                                     latest_seek = None;
+                                    sent_seek_seq = None;
                                     pending_seek_seq = None;
                                     last_fast_seek_pts = None;
                                     restore_from_shuttle(ctx, base_speed, &mut shuttle_modified);
@@ -457,7 +462,7 @@ mod win_actor {
                                     last_fast_seek_pts = Some(pts_sec);
                                     "absolute+keyframes"
                                 };
-                                pending_seek_seq = Some(seq);
+                                sent_seek_seq = Some(seq);
                                 if let Err(e) = api_bg.command_strs(ctx, &["seek", &ts, mode]) {
                                     let _ = ev_tx.send(PlaybackEvent::Error(e));
                                 }
@@ -509,6 +514,9 @@ mod win_actor {
                                         vo,
                                         hwdec,
                                     });
+                                }
+                                MPV_EVENT_SEEK => {
+                                    pending_seek_seq = sent_seek_seq.take().or(pending_seek_seq);
                                 }
                                 MPV_EVENT_PLAYBACK_RESTART => {
                                     let vo =
