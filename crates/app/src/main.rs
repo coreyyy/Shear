@@ -6359,6 +6359,17 @@ impl ShearApp {
                     self.schedule_visible_thumbs(true);
                     changed = true;
                 }
+                PlaybackEvent::LoadFailed { job_gen, reason } if job_gen == self.job_gen => {
+                    diagnostics::record_session_event("playback_error", &reason);
+                    if !self.status.is_error {
+                        self.set_persistent_status(
+                            format!("Could not play this file: {reason}"),
+                            true,
+                        );
+                        self.preserve_status_after_index_gen = Some(job_gen);
+                    }
+                    changed = true;
+                }
                 PlaybackEvent::TimePos { job_gen, pos_sec } if job_gen == self.job_gen => {
                     // Anti-flicker rule: only adopt asynchronous mpv TimePos during active playback.
                     // While paused or dragging, `playhead_sec` is owned strictly by user commands.
@@ -38158,6 +38169,53 @@ mod tests {
         assert_eq!(cursor(cx), gpui::CursorStyle::OpenHand);
         cx.simulate_keystrokes("ctrl-z");
         assert_eq!(history_state(&app, cx), whole);
+    }
+
+    #[gpui::test]
+    fn a_failed_preview_stays_on_screen_unless_a_worse_error_is_there(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| {
+            let (index_tx, index_rx) = mpsc::channel();
+            let (playback_tx, playback_rx) = mpsc::channel();
+            a.index_rx = index_rx;
+            a.playback_rx = Some(playback_rx);
+            let fail = |a: &mut ShearApp, job_gen| {
+                playback_tx
+                    .send(PlaybackEvent::LoadFailed {
+                        job_gen,
+                        reason: "unrecognized file format".to_owned(),
+                    })
+                    .unwrap();
+                a.poll_actors();
+            };
+            let shown = |a: &ShearApp| (a.status.line.clone(), a.status.is_error);
+            let replaced = a.job_gen;
+            a.job_gen = replaced.next();
+            a.set_persistent_status("Indexing clip.mp4...", false);
+
+            fail(a, replaced);
+            assert_eq!(shown(a), ("Indexing clip.mp4...".to_owned(), false));
+
+            let failed = (
+                "Could not play this file: unrecognized file format".to_owned(),
+                true,
+            );
+            fail(a, a.job_gen);
+            assert_eq!(shown(a), failed);
+            let media = vfr_fixture();
+            finish_replace_reload_with_media(a, &index_tx, media);
+            assert_eq!(shown(a), failed, "the finished index leaves it there");
+
+            a.set_persistent_status("Your edited export is safe at clip.part", true);
+            fail(a, a.job_gen);
+            assert_eq!(
+                shown(a),
+                ("Your edited export is safe at clip.part".to_owned(), true),
+                "where a failed export was saved matters more"
+            );
+        });
     }
 
     #[gpui::test]

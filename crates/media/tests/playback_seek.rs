@@ -209,3 +209,27 @@ fn seek_sent_while_another_file_replaces_the_open_one_lands() {
         assert_seek_lands(&player, wanted, 6.0);
     }
 }
+
+#[test]
+fn a_file_mpv_cannot_open_reports_why_and_ignores_seeks() {
+    let Some(player) = Player::open() else { return };
+    let path = std::env::temp_dir().join(format!("shear_unplayable_{}.mp4", std::process::id()));
+    std::fs::write(&path, b"this is not a video").unwrap();
+    player.load(1, &path);
+    player.seek(1, 1, 6.0);
+    let mut events = player.events_until(Duration::from_secs(2), |ev| {
+        matches!(ev, PlaybackEvent::LoadFailed { .. })
+    });
+    player.seek(1, 2, 6.0);
+    events.extend(player.events_until(Duration::from_millis(500), |_| false));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(errors(&events), Vec::<&str>::new());
+    let failures: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match ev {
+            PlaybackEvent::LoadFailed { job_gen, reason } => Some((*job_gen, reason.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures, [(JobGen(1), "unrecognized file format")]);
+}
