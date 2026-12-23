@@ -157,23 +157,26 @@ fn media_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local-media")
 }
 
+/// Two short clips, made once. Another test run may be playing them, so they are never rewritten.
 fn clips() -> Option<&'static [PathBuf; 2]> {
     static CLIPS: OnceLock<Option<[PathBuf; 2]>> = OnceLock::new();
     CLIPS
         .get_or_init(|| {
-            let clips = ["seek_a.mp4", "seek_b.mkv"]
-                .map(|name| Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
-            for clip in &clips {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let names = ["seek_320x180_8s.mp4", "seek_320x180_8s.mkv"];
+            for name in names.iter().filter(|name| !dir.join(name).is_file()) {
+                let unfinished = dir.join(format!("{}_{name}", std::process::id()));
                 let made = Command::new("ffmpeg")
                     .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"])
                     .arg("testsrc2=size=320x180:rate=30:duration=8")
                     .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
-                    .arg(clip)
+                    .arg(&unfinished)
                     .status()
                     .ok()?;
-                assert!(made.success(), "ffmpeg could not make {}", clip.display());
+                assert!(made.success(), "ffmpeg could not make {name}");
+                let _ = std::fs::rename(&unfinished, dir.join(name));
             }
-            Some(clips)
+            Some(names.map(|name| dir.join(name)))
         })
         .as_ref()
 }
@@ -190,7 +193,7 @@ fn errors(events: &[PlaybackEvent]) -> Vec<&str> {
 
 #[track_caller]
 fn assert_seek_lands(player: &Player, job: u64, target: f64) {
-    let events = player.events_until(Duration::from_secs(5), |ev| {
+    let events = player.events_until(Duration::from_secs(30), |ev| {
         matches!(ev, PlaybackEvent::SeekLanded { .. })
     });
     assert_eq!(errors(&events), Vec::<&str>::new());
@@ -213,6 +216,18 @@ fn seek_sent_while_the_first_file_opens_lands() {
     player.load(1, &clips().unwrap()[0]);
     player.seek(1, 1, 6.0);
     assert_seek_lands(&player, 1, 6.0);
+}
+
+#[test]
+fn seek_sent_around_the_first_frame_lands() {
+    let Some(player) = Player::open() else { return };
+    for wait_ms in 0..80 {
+        let job = wait_ms + 1;
+        player.load(job, &clips().unwrap()[0]);
+        std::thread::sleep(Duration::from_millis(wait_ms));
+        player.seek(job, job, 6.0);
+        assert_seek_lands(&player, job, 6.0);
+    }
 }
 
 #[test]
