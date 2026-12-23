@@ -67,17 +67,14 @@ const SHORTCUT_GROUPS: [&[ShortcutRow]; 3] = {
                 false,
                 &[Key("Space"), Sep("/"), Key("P")],
             ),
-            ("Jump back / forward", false, &[Key("Alt"), Key("←/→")]),
+            ("Jump back / forward", false, &[Key("←/→")]),
+            ("Jump 10% of the timeline", false, &[Key("Alt"), Key("←/→")]),
             (
                 "Previous / next pin or cut",
                 false,
                 &[Key("Shift"), Key("←/→")],
             ),
-            (
-                "Step frame",
-                false,
-                &[Key(","), Key("."), Sep("/"), Key("←/→")],
-            ),
+            ("Step frame", false, &[Key(","), Key(".")]),
             (
                 "Shuttle / loop",
                 false,
@@ -854,6 +851,8 @@ mod tests {
         WindowAppearance,
     };
 
+    use shear_domain::FrameIndex;
+
     use super::*;
     use crate::prefs::UserPrefs;
     use crate::tests::test_editor;
@@ -1038,19 +1037,76 @@ mod tests {
         for (selector, seconds) in [
             ("set-jump-0", 1.0),
             ("set-jump-2", 10.0),
+            ("set-jump-3", 30.0),
             ("set-jump-1", 5.0),
         ] {
             click(&mut settings, selector);
-            app.update(cx, |app, _| app.playhead_sec = 11.0);
-            cx.simulate_keystrokes("alt-left");
-            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 11.0 - seconds);
-            cx.simulate_keystrokes("alt-right");
-            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 11.0);
+            app.update(cx, |app, _| {
+                app.duration_sec = 60.0;
+                app.playhead_sec = 31.0;
+            });
+            cx.simulate_keystrokes("left");
+            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 31.0 - seconds);
+            cx.simulate_keystrokes("right");
+            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 31.0);
 
             click(cx, "btn-jump-back");
-            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 11.0 - seconds);
+            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 31.0 - seconds);
             click(cx, "btn-jump-forward");
-            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 11.0);
+            assert_eq!(app.read_with(cx, |app, _| app.playhead_sec), 31.0);
+        }
+    }
+
+    #[gpui::test]
+    fn alt_arrows_jump_a_tenth_of_the_visible_timeline(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let frame_sec = app.read_with(cx, |app, _| 1.0 / app.estimated_fps());
+        for (zoom, step) in [(1.0, 1.2), (4.0, 0.3), (64.0, frame_sec)] {
+            for paused in [false, true] {
+                app.update(cx, |app, _| {
+                    app.viewport.zoom = zoom;
+                    app.playhead_sec = 6.0;
+                    app.is_paused = paused;
+                });
+                for (key, expected) in [("alt-right", 6.0 + step), ("alt-left", 6.0)] {
+                    cx.simulate_keystrokes(key);
+                    let (playhead, is_paused) =
+                        app.read_with(cx, |app, _| (app.playhead_sec, app.is_paused));
+                    assert!(
+                        (playhead - expected).abs() < 1e-9,
+                        "{key} at {zoom}x: {playhead}, not {expected}"
+                    );
+                    assert_eq!(is_paused, paused);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn arrows_jump_without_pausing_and_comma_and_period_step_a_frame(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let state =
+            |cx: &VisualTestContext| app.read_with(cx, |app, _| (app.playhead_sec, app.is_paused));
+        for paused in [false, true] {
+            app.update(cx, |app, _| {
+                app.playhead_sec = 6.0;
+                app.is_paused = paused;
+            });
+            cx.simulate_keystrokes("right");
+            assert_eq!(state(cx), (11.0, paused));
+            cx.simulate_keystrokes("left left");
+            assert_eq!(state(cx), (1.0, paused));
+        }
+
+        for (key, expected) in [(".", FrameIndex(121)), (",", FrameIndex(119))] {
+            app.update(cx, |app, _| {
+                app.seek_to_frame(FrameIndex(120));
+                app.is_paused = false;
+            });
+            cx.simulate_keystrokes(key);
+            let frame = app.read_with(cx, |app, _| app.current_frame_index());
+            assert_eq!(frame, expected, "{key}");
+            assert!(state(cx).1, "stepping a frame pauses");
         }
     }
 
@@ -1217,7 +1273,7 @@ mod tests {
         assert_eq!(settings(&app, cx).jump_step, JumpStep::One);
         press(&mut window, "tab tab enter");
         assert_eq!(settings(&app, cx).jump_step, JumpStep::Ten);
-        press(&mut window, "tab tab enter");
+        press(&mut window, "tab tab tab enter");
         assert_eq!(settings(&app, cx).export_folder, ExportFolder::NextToSource);
         press(&mut window, "tab tab space");
         assert!(settings(&app, cx).strip_metadata);

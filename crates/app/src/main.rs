@@ -505,6 +505,9 @@ impl VideoSurface for TestVideoSurface {
     fn show_overlay(&self, _: isize, _: bool) {}
 }
 
+/// How much of the visible timeline Alt+Left and Alt+Right cross.
+const LONG_JUMP_SHARE: f64 = 0.1;
+
 /// What a key does while the video is full screen, in whichever window has focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlayerKey {
@@ -514,6 +517,8 @@ enum PlayerKey {
     StepForward,
     JumpBack,
     JumpForward,
+    LongJumpBack,
+    LongJumpForward,
     PreviousStop,
     NextStop,
     ShuttleReverse,
@@ -539,10 +544,12 @@ fn player_key(ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<PlayerKey
     Some(match (ctrl, shift, alt, key) {
         (false, false, false, "escape" | "f" | "f11") => PlayerKey::Exit,
         (false, false, false, "space") => PlayerKey::TogglePlay,
-        (false, false, false, "left" | ",") => PlayerKey::StepBack,
-        (false, false, false, "right" | ".") => PlayerKey::StepForward,
-        (false, false, true, "left") => PlayerKey::JumpBack,
-        (false, false, true, "right") => PlayerKey::JumpForward,
+        (false, false, false, ",") => PlayerKey::StepBack,
+        (false, false, false, ".") => PlayerKey::StepForward,
+        (false, false, false, "left") => PlayerKey::JumpBack,
+        (false, false, false, "right") => PlayerKey::JumpForward,
+        (false, false, true, "left") => PlayerKey::LongJumpBack,
+        (false, false, true, "right") => PlayerKey::LongJumpForward,
         (false, true, false, "left") => PlayerKey::PreviousStop,
         (false, true, false, "right") => PlayerKey::NextStop,
         (false, false, false, "j") => PlayerKey::ShuttleReverse,
@@ -4496,6 +4503,8 @@ struct ShearApp {
     job_gen: JobGen,
     waveform_gen: JobGen,
     seek_seq: u64,
+    /// Older than `seek_seq` while a seek is on its way, when mpv still reports the old position.
+    landed_seek_seq: u64,
     current_path: Option<PathBuf>,
     current_source_bytes: u64,
     media: Option<Arc<IndexedMedia>>,
@@ -4791,6 +4800,7 @@ impl ShearApp {
             job_gen: JobGen(0),
             waveform_gen: JobGen(0),
             seek_seq: 0,
+            landed_seek_seq: 0,
             current_path: None,
             current_source_bytes: 0,
             media: None,
@@ -5190,6 +5200,8 @@ impl ShearApp {
             PlayerKey::StepForward => self.step_frames(1),
             PlayerKey::JumpBack => self.jump(false),
             PlayerKey::JumpForward => self.jump(true),
+            PlayerKey::LongJumpBack => self.long_jump(false),
+            PlayerKey::LongJumpForward => self.long_jump(true),
             PlayerKey::PreviousStop => self.jump_to_adjacent_nav(false),
             PlayerKey::NextStop => self.jump_to_adjacent_nav(true),
             PlayerKey::ShuttleReverse => self.shuttle_reverse(),
@@ -5634,6 +5646,7 @@ impl ShearApp {
                 job_gen: self.job_gen,
                 path: path.clone(),
             });
+            self.landed_seek_seq = self.seek_seq;
         }
         self.indexer.request_index(self.job_gen, path.clone());
         self.waveform_worker
@@ -5777,6 +5790,7 @@ impl ShearApp {
                         job_gen: self.job_gen,
                         path: reload_path.clone(),
                     });
+                    self.landed_seek_seq = self.seek_seq;
                 }
                 if self.pyramid.base_len() == 0 {
                     self.waveform_busy = true;
@@ -6373,7 +6387,10 @@ impl ShearApp {
                 PlaybackEvent::TimePos { job_gen, pos_sec } if job_gen == self.job_gen => {
                     // Anti-flicker rule: only adopt asynchronous mpv TimePos during active playback.
                     // While paused or dragging, `playhead_sec` is owned strictly by user commands.
-                    if !self.is_paused && !self.timeline_drag_active() {
+                    if !self.is_paused
+                        && !self.timeline_drag_active()
+                        && self.landed_seek_seq == self.seek_seq
+                    {
                         self.playhead_sec = pos_sec.max(0.0);
                         if self.duration_sec > 0.0
                             && self
@@ -6395,6 +6412,7 @@ impl ShearApp {
                     vo,
                     hwdec,
                 } if job_gen == self.job_gen => {
+                    self.landed_seek_seq = seq;
                     // Anti-flicker rule: never let stale in-flight seeks or mid-drag landings pull
                     // the UI playhead backwards while the user is dragging!
                     if !self.timeline_drag_active()
@@ -7114,10 +7132,10 @@ impl ShearApp {
         {
             self.schedule_visible_thumbs(false);
         }
+        let was_playing = !std::mem::replace(&mut self.is_paused, true);
         if let Some(pb) = &self.playback {
-            if !self.is_paused {
+            if was_playing {
                 pb.send(PlaybackCommand::Pause);
-                self.is_paused = true;
             }
             pb.send(PlaybackCommand::SeekExactPts {
                 job_gen: self.job_gen,
@@ -7205,12 +7223,28 @@ impl ShearApp {
     }
 
     fn jump(&mut self, forward: bool) {
+        self.jump_by(self.settings.jump_step.seconds(), forward);
+    }
+
+    /// Moves by a share of the visible timeline, and by at least a frame when zoomed far in.
+    fn long_jump(&mut self, forward: bool) {
+        let visible_sec = self.viewport.visible_span() * self.duration_sec;
+        let step = (visible_sec * LONG_JUMP_SHARE).max(1.0 / self.estimated_fps());
+        self.jump_by(step, forward);
+    }
+
+    fn jump_by(&mut self, step: f64, forward: bool) {
         if self.media.is_none() || self.duration_sec <= 0.0 {
             return;
         }
-        let step = self.settings.jump_step.seconds();
-        let delta = if forward { step } else { -step };
-        self.seek_to_seconds((self.playhead_sec + delta).clamp(0.0, self.duration_sec));
+        let target = self.playhead_sec + if forward { step } else { -step };
+        if self.is_paused {
+            self.seek_to_seconds(target);
+        } else {
+            self.stop_preview_mode();
+            self.shuttle_rate = 1.0;
+            self.seek_while_playing(target);
+        }
     }
 
     fn toggle_play_pause(&mut self) {
@@ -11409,11 +11443,11 @@ impl ShearApp {
         if alt && !ctrl && !shift {
             match key {
                 "left" => {
-                    self.jump(false);
+                    self.long_jump(false);
                     cx.notify();
                 }
                 "right" => {
-                    self.jump(true);
+                    self.long_jump(true);
                     cx.notify();
                 }
                 "up" => {
@@ -11502,8 +11536,10 @@ impl ShearApp {
             (false, false, "k") => self.shuttle_stop(),
             (false, false, "l") => self.shuttle_forward(),
             (false, false, "g") => self.begin_timecode_edit(Some(window), cx),
-            (false, false, "left") | (false, false, ",") => self.step_frames(-1),
-            (false, false, "right") | (false, false, ".") => self.step_frames(1),
+            (false, false, "left") => self.jump(false),
+            (false, false, "right") => self.jump(true),
+            (false, false, ",") => self.step_frames(-1),
+            (false, false, ".") => self.step_frames(1),
             (false, true, "left") => self.jump_to_adjacent_nav(false),
             (false, true, "right") => self.jump_to_adjacent_nav(true),
             (false, true, "up") if self.current_path.is_some() => {
@@ -28860,7 +28896,7 @@ mod tests {
         let frame =
             |cx: &mut gpui::VisualTestContext| app.read_with(cx, |a, _| a.current_frame_index());
 
-        cx.simulate_keystrokes("right");
+        cx.simulate_keystrokes(".");
         assert_eq!(frame(cx), FrameIndex(121));
         cx.simulate_keystrokes(",");
         assert_eq!(frame(cx), FrameIndex(120));
@@ -36231,7 +36267,7 @@ mod tests {
             |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.current_frame_index());
         let before = frame(&bar);
         bar.simulate_keystrokes("right");
-        assert!(frame(&bar) > before, "frame step works from the bar");
+        assert!(frame(&bar) > before, "arrows work from the bar");
 
         // Mouse idle hides the bar, mouse movement brings it back, and keys still work hidden.
         app.update(cx, |a, cx| {
@@ -36281,9 +36317,9 @@ mod tests {
             assert!(is_full_screen(cx), "{enter} enters full screen");
             let before = app.read_with(cx, |a, _| a.current_frame_index());
             app.update(cx, |a, cx| {
-                a.apply_full_screen_input(FullScreenInput::plain_key(0x27), cx)
+                a.apply_full_screen_input(FullScreenInput::plain_key(0x25), cx)
             });
-            assert!(app.read_with(cx, |a, _| a.current_frame_index()) > before);
+            assert!(app.read_with(cx, |a, _| a.current_frame_index()) < before);
             app.update(cx, |a, cx| a.apply_full_screen_input(exit, cx));
             cx.run_until_parked();
             assert!(
@@ -36775,7 +36811,7 @@ mod tests {
         cx.simulate_keystrokes("right");
         assert!(
             app.read_with(cx, |a, _| a.current_frame_index()) > frame,
-            "arrows still step"
+            "arrows still jump"
         );
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -37143,8 +37179,11 @@ mod tests {
             ((false, false, false, "f11"), Some(K::Exit)),
             ((false, false, false, "space"), Some(K::TogglePlay)),
             ((false, false, false, ","), Some(K::StepBack)),
-            ((false, false, false, "right"), Some(K::StepForward)),
-            ((false, false, true, "left"), Some(K::JumpBack)),
+            ((false, false, false, "."), Some(K::StepForward)),
+            ((false, false, false, "left"), Some(K::JumpBack)),
+            ((false, false, false, "right"), Some(K::JumpForward)),
+            ((false, false, true, "left"), Some(K::LongJumpBack)),
+            ((false, false, true, "right"), Some(K::LongJumpForward)),
             ((false, true, false, "right"), Some(K::NextStop)),
             ((false, false, false, "j"), Some(K::ShuttleReverse)),
             ((false, false, false, "k"), Some(K::ShuttleStop)),
@@ -38169,6 +38208,47 @@ mod tests {
         assert_eq!(cursor(cx), gpui::CursorStyle::OpenHand);
         cx.simulate_keystrokes("ctrl-z");
         assert_eq!(history_state(&app, cx), whole);
+    }
+
+    #[gpui::test]
+    fn quick_jumps_add_up_while_the_player_still_reports_the_old_position(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = test_editor(cx);
+        let (playback_tx, playback_rx) = mpsc::channel();
+        app.update(cx, |a, _| {
+            a.playback_rx = Some(playback_rx);
+            a.playhead_sec = 1.0;
+            a.is_paused = false;
+        });
+        let report = |cx: &mut gpui::VisualTestContext, landed: bool, pos_sec: f64| {
+            app.update(cx, |a, _| {
+                let job_gen = a.job_gen;
+                playback_tx
+                    .send(if landed {
+                        PlaybackEvent::SeekLanded {
+                            job_gen,
+                            seq: a.seek_seq,
+                            pos_sec,
+                            vo: String::new(),
+                            hwdec: String::new(),
+                        }
+                    } else {
+                        PlaybackEvent::TimePos { job_gen, pos_sec }
+                    })
+                    .unwrap();
+                a.poll_actors();
+                a.playhead_sec
+            })
+        };
+
+        cx.simulate_keystrokes("right");
+        assert_eq!(report(cx, false, 1.1), 6.0);
+        cx.simulate_keystrokes("right");
+        assert_eq!(report(cx, false, 1.2), 11.0);
+
+        assert_eq!(report(cx, true, 11.0), 11.0);
+        assert_eq!(report(cx, false, 11.1), 11.1, "playback moves it again");
     }
 
     #[gpui::test]

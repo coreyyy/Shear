@@ -533,7 +533,7 @@ impl Render for PlayerBar {
                                             )
                                             .tooltip(tooltip_over_video(
                                                 format!("Back {jump_step}"),
-                                                Some("Alt ←"),
+                                                Some("←"),
                                             ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
@@ -585,7 +585,7 @@ impl Render for PlayerBar {
                                             )
                                             .tooltip(tooltip_over_video(
                                                 format!("Forward {jump_step}"),
-                                                Some("Alt →"),
+                                                Some("→"),
                                             ))
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
