@@ -55,10 +55,11 @@ pub enum JumpStep {
     #[default]
     Five,
     Ten,
+    Thirty,
 }
 
 impl JumpStep {
-    pub const ALL: [Self; 3] = [Self::One, Self::Five, Self::Ten];
+    pub const ALL: [Self; 4] = [Self::One, Self::Five, Self::Ten, Self::Thirty];
 
     #[must_use]
     pub const fn seconds(self) -> f64 {
@@ -66,6 +67,7 @@ impl JumpStep {
             Self::One => 1.0,
             Self::Five => 5.0,
             Self::Ten => 10.0,
+            Self::Thirty => 30.0,
         }
     }
 
@@ -75,6 +77,7 @@ impl JumpStep {
             Self::One => "1 s",
             Self::Five => "5 s",
             Self::Ten => "10 s",
+            Self::Thirty => "30 s",
         }
     }
 
@@ -83,6 +86,7 @@ impl JumpStep {
             Self::One => "1",
             Self::Five => "5",
             Self::Ten => "10",
+            Self::Thirty => "30",
         }
     }
 
@@ -635,7 +639,7 @@ mod tests {
                 theme: ThemeChoice::Light,
                 export_folder: ExportFolder::NextToSource,
                 strip_metadata: true,
-                jump_step: JumpStep::Ten,
+                jump_step: JumpStep::Thirty,
             },
         };
         let encoded = custom.to_json();
@@ -806,7 +810,7 @@ mod tests {
     fn a_bad_choice_costs_only_itself() {
         let raw = r#"{
             "theme": "system",
-            "jump_step": "30",
+            "jump_step": "45",
             "export_folder": "somewhere",
             "strip_metadata": true,
             "volume": 0.35
