@@ -47,11 +47,11 @@ pub use timeline_math::{
     resolve_pixel_snap, step_preview_playback, step_preview_playback_from,
 };
 pub use transcode::{
-    AvailableEncoders, CutAccuracy, ExportMode, FrameRateCap, MIN_ENCODED_SIDE, PlanError,
-    QualityLevel, RateControlMode, ResolutionCap, ResolvedAudioPlan, ResolvedRateControl,
-    SIZE_LIMIT_LADDER_MB, TranscodeAudioMode, TranscodeConfig, TranscodePlan, VideoCodecChoice,
-    can_passthru_audio_in_mp4, encodable_height, max_duration_for_limit_sec, plan_transcode,
-    smallest_fitting_limit_mb,
+    AvailableEncoders, CutAccuracy, ExportChoices, ExportMode, FrameRateCap, MIN_ENCODED_SIDE,
+    PlanError, QualityLevel, RateControlMode, ResolutionCap, ResolvedAudioPlan,
+    ResolvedRateControl, SIZE_LIMIT_LADDER_MB, TranscodeAudioMode, TranscodeConfig, TranscodePlan,
+    VideoCodecChoice, can_passthru_audio_in_mp4, encodable_height, max_duration_for_limit_sec,
+    plan_transcode, smallest_fitting_limit_mb,
 };
 pub use undo::UndoStack;
 pub use waveform::{DEFAULT_WAVEFORM_CAP_BYTES, PeakPyramid, PeakSample};
