@@ -451,6 +451,42 @@ impl TranscodeConfig {
     }
 }
 
+/// What the user picked in the Export tab. A file or machine that cannot use a pick changes only
+/// the `TranscodeConfig` it resolves to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportChoices {
+    pub mode: ExportMode,
+    /// `None` follows the source.
+    pub codec: Option<VideoCodecChoice>,
+    pub quality: QualityLevel,
+    pub size_limit_mb: Option<NonZeroU32>,
+    pub max_resolution: ResolutionCap,
+    pub max_fps: FrameRateCap,
+    pub audio: TranscodeAudioMode,
+}
+
+impl ExportChoices {
+    #[must_use]
+    pub fn resolve(
+        &self,
+        src_video_codec: Option<&str>,
+        src_height: u32,
+        encoders: AvailableEncoders,
+    ) -> TranscodeConfig {
+        TranscodeConfig {
+            codec: self
+                .codec
+                .unwrap_or_else(|| encoders.preferred_for_source(src_video_codec)),
+            quality: self.quality,
+            size_limit_mb: self.size_limit_mb,
+            max_resolution: self.max_resolution,
+            max_fps: self.max_fps,
+            audio: self.audio,
+        }
+        .normalized(src_height, encoders)
+    }
+}
+
 #[must_use]
 pub fn can_passthru_audio_in_mp4(
     src_audio_codec: Option<&str>,
@@ -930,6 +966,64 @@ mod tests {
         assert_eq!(ResolutionCap::options_for(480), vec![ResolutionCap::Source]);
         assert_eq!(ResolutionCap::P1080.normalized(720), ResolutionCap::Source);
         assert_eq!(ResolutionCap::P720.normalized(1080), ResolutionCap::P720);
+    }
+
+    #[test]
+    fn export_choices_resolve_for_the_source_and_the_machine() {
+        let all = AvailableEncoders {
+            h264_mf: true,
+            hevc_mf: true,
+            av1_mf: true,
+        };
+        let h264_only = AvailableEncoders::default();
+        let untouched = ExportChoices::default();
+        assert_eq!(untouched.mode, ExportMode::Lossless);
+        assert_eq!(untouched.resolve(None, 0, all), TranscodeConfig::default());
+
+        let codec = |picked, source, encoders| {
+            ExportChoices {
+                codec: picked,
+                ..untouched
+            }
+            .resolve(source, 1080, encoders)
+            .codec
+        };
+        let (h264, hevc, av1) = (
+            VideoCodecChoice::H264,
+            VideoCodecChoice::Hevc,
+            VideoCodecChoice::Av1,
+        );
+        assert_eq!(codec(None, Some("hevc"), all), hevc);
+        assert_eq!(codec(None, Some("hevc"), h264_only), h264);
+        assert_eq!(codec(Some(h264), Some("hevc"), all), h264);
+        assert_eq!(codec(Some(av1), Some("hevc"), all), av1);
+        assert_eq!(codec(Some(av1), Some("hevc"), h264_only), h264);
+
+        let picked = ExportChoices {
+            mode: ExportMode::Transcode,
+            codec: Some(hevc),
+            quality: QualityLevel::Compact,
+            size_limit_mb: NonZeroU32::new(25),
+            max_resolution: ResolutionCap::P1080,
+            max_fps: FrameRateCap::Fps30,
+            audio: TranscodeAudioMode::Mute,
+        };
+        let large = TranscodeConfig {
+            codec: hevc,
+            quality: QualityLevel::Compact,
+            size_limit_mb: NonZeroU32::new(25),
+            max_resolution: ResolutionCap::P1080,
+            max_fps: FrameRateCap::Fps30,
+            audio: TranscodeAudioMode::Mute,
+        };
+        assert_eq!(picked.resolve(Some("h264"), 2160, all), large);
+        assert_eq!(
+            picked.resolve(Some("h264"), 720, all),
+            TranscodeConfig {
+                max_resolution: ResolutionCap::Source,
+                ..large
+            }
+        );
     }
 
     #[test]

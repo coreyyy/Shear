@@ -33,21 +33,22 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use shear_domain::{
     AvailableEncoders, CompatibilityFix, ContainerFormat, Crop, CropAspect, CropRect, CutAccuracy,
-    CutEdge, CutMode, CutWarning, DEFAULT_WAVEFORM_CAP_BYTES, ExportMode, ExportSpeed,
-    FilmstripLayout, FrameEntry, FrameIndex, FrameRateCap, IssueSeverity, JobGen, MediaIndex,
-    MergeClipEntry, MergeCompatibility, OutputPolicy, PeakPyramid, PictureArea, PinSnapConfig,
-    PinSnapKind, PlanError, PlaybackSpeed, PreviewAction, QualityLevel, RequestedRange,
-    ResolutionCap, ResolvedAudioPlan, RulerHit, RulerKeyframeTick, SIZE_LIMIT_LADDER_MB,
-    SafeCutRange, SnapTargets, SpeedAudioPolicy, StreamIndex, StreamInfo, StreamKind, ThumbKey,
-    TimelineViewport, TranscodeAudioMode, TranscodeConfig, TranscodePlan, TrimmerHit, UndoStack,
-    VideoCodecChoice, absolute_long_path, align_range_to_lossless_boundaries, build_export_plan,
-    chapters_to_frame_ranges, check_lossless_export_compatibility, check_merge_compatibility,
-    compute_filmstrip_layout, compute_ruler_keyframe_ticks, effective_export_streams,
-    export_output_paths, find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer,
-    lossless_edge_snap_frames, merge_output_label, merge_uses_lossless_flac_reencode,
-    paths_collide, plan_new_segment_at, plan_transcode, resolve_pixel_snap, resolve_safe_cut,
-    smallest_fitting_limit_mb, split_segment_output_path, step_preview_playback_from,
-    suggest_merge_container, suggested_merge_output_path,
+    CutEdge, CutMode, CutWarning, DEFAULT_WAVEFORM_CAP_BYTES, ExportChoices, ExportMode,
+    ExportSpeed, FilmstripLayout, FrameEntry, FrameIndex, FrameRateCap, IssueSeverity, JobGen,
+    MediaIndex, MergeClipEntry, MergeCompatibility, OutputPolicy, PeakPyramid, PictureArea,
+    PinSnapConfig, PinSnapKind, PlanError, PlaybackSpeed, PreviewAction, QualityLevel,
+    RequestedRange, ResolutionCap, ResolvedAudioPlan, RulerHit, RulerKeyframeTick,
+    SIZE_LIMIT_LADDER_MB, SafeCutRange, SnapTargets, SpeedAudioPolicy, StreamIndex, StreamInfo,
+    StreamKind, ThumbKey, TimelineViewport, TranscodeAudioMode, TranscodeConfig, TranscodePlan,
+    TrimmerHit, UndoStack, VideoCodecChoice, absolute_long_path,
+    align_range_to_lossless_boundaries, build_export_plan, chapters_to_frame_ranges,
+    check_lossless_export_compatibility, check_merge_compatibility, compute_filmstrip_layout,
+    compute_ruler_keyframe_ticks, effective_export_streams, export_output_paths,
+    find_adjacent_nav_frame, hit_test_ruler, hit_test_trimmer, lossless_edge_snap_frames,
+    merge_output_label, merge_uses_lossless_flac_reencode, paths_collide, plan_new_segment_at,
+    plan_transcode, resolve_pixel_snap, resolve_safe_cut, smallest_fitting_limit_mb,
+    split_segment_output_path, step_preview_playback_from, suggest_merge_container,
+    suggested_merge_output_path,
 };
 use shear_media::crop_overlay::{CropGuide, CropOverlay, CropOverlayStyle, EditingLook};
 use shear_media::indexer::{
@@ -4588,7 +4589,7 @@ struct ShearApp {
     inspector: InspectorState,
     export_mode: ExportMode,
     transcode_config: TranscodeConfig,
-    user_chose_transcode_codec: bool,
+    export_choices: ExportChoices,
     export_adjust_unfolded: bool,
     available_encoders: AvailableEncoders,
     encoder_probe_rx: Option<Receiver<AvailableEncoders>>,
@@ -4878,9 +4879,9 @@ impl ShearApp {
             last_export_dir: prefs.last_export_dir.filter(|dir| dir.is_dir()),
             export_dir: None,
             inspector: InspectorState::new(InspectorTab::Segments),
-            export_mode: ExportMode::Lossless,
+            export_mode: prefs.export.mode,
             transcode_config: TranscodeConfig::default(),
-            user_chose_transcode_codec: false,
+            export_choices: prefs.export,
             export_adjust_unfolded: false,
             available_encoders: AvailableEncoders::default(),
             encoder_probe_rx: Some(enc_rx),
@@ -4916,6 +4917,7 @@ impl ShearApp {
             saved_window_size: initial_window_size,
         };
         app.refresh_export_dir();
+        app.apply_transcode_choices();
 
         if let Some(clip) = initial_clip {
             if !extra_initial_clips.is_empty() {
@@ -5681,7 +5683,7 @@ impl ShearApp {
         self.export_speed = ExportSpeed::Normal;
         self.export_speed_audio = SpeedAudioPolicy::PitchPreserved;
         self.user_chose_container = false;
-        self.user_chose_transcode_codec = false;
+        self.export_mode = self.export_choices.mode;
         self.planned_export_path = None;
         self.export_rotation_cw = 0;
         self.crop_grip = CropGrip::Away;
@@ -5696,6 +5698,7 @@ impl ShearApp {
         self.current_source_bytes = 0;
         self.current_path = None;
         self.media = None;
+        self.apply_transcode_choices();
         if let Some(old_cover) = self.cover_art_image.take() {
             self.retired_cover_art.push(old_cover);
         }
@@ -6039,6 +6042,7 @@ impl ShearApp {
             snap_to_keyframes: self.snap_to_keyframes,
             last_export_dir: self.last_export_dir.clone(),
             settings: self.settings.clone(),
+            export: self.export_choices,
         }
         .clamped()
     }
@@ -6255,13 +6259,7 @@ impl ShearApp {
                 Ok(caps) => {
                     self.available_encoders = caps;
                     self.encoder_probe_rx = None;
-                    if !self.user_chose_transcode_codec {
-                        let src_codec = self.primary_source_video_codec();
-                        self.transcode_config.codec =
-                            caps.preferred_for_source(src_codec.as_deref());
-                    } else if !caps.supports_codec(self.transcode_config.codec) {
-                        self.transcode_config.codec = VideoCodecChoice::H264;
-                    }
+                    self.apply_transcode_choices();
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -6547,7 +6545,7 @@ impl ShearApp {
                         self.cover_art_image = Some(Arc::new(cover_art_to_gpui_image(art)));
                     }
                     self.media = Some(media);
-                    self.sync_transcode_defaults_for_media();
+                    self.apply_transcode_choices();
                     if let Some(path) = self.current_path.clone() {
                         self.record_recent_file(path);
                     }
@@ -6630,7 +6628,7 @@ impl ShearApp {
                         ),
                     );
                     self.media = Some(media);
-                    self.sync_transcode_defaults_for_media();
+                    self.apply_transcode_choices();
                     if let Some(path) = self.current_path.clone() {
                         self.record_recent_file(path);
                     }
@@ -8175,6 +8173,7 @@ impl ShearApp {
         };
         self.cancel_crop_drag();
         self.export_rotation_cw = snapped;
+        self.apply_transcode_choices();
         if let Some(pb) = &self.playback {
             pb.send(PlaybackCommand::SetVideoRotate(snapped));
         }
@@ -8230,16 +8229,19 @@ impl ShearApp {
         })
     }
 
-    fn sync_transcode_defaults_for_media(&mut self) {
+    fn apply_transcode_choices(&mut self) {
         let (_, rot_h) = self.rotated_video_dims();
-        self.transcode_config.max_resolution =
-            self.transcode_config.max_resolution.normalized(rot_h);
-        if !self.user_chose_transcode_codec {
-            let src_codec = self.primary_source_video_codec();
-            self.transcode_config.codec = self
-                .available_encoders
-                .preferred_for_source(src_codec.as_deref());
-        }
+        self.transcode_config = self.export_choices.resolve(
+            self.primary_source_video_codec().as_deref(),
+            rot_h,
+            self.available_encoders,
+        );
+    }
+
+    fn choose_transcode(&mut self, choose: impl FnOnce(&mut ExportChoices)) {
+        choose(&mut self.export_choices);
+        self.apply_transcode_choices();
+        self.persist_prefs();
     }
 
     fn enable_primary_video_stream(&mut self) {
@@ -8283,6 +8285,13 @@ impl ShearApp {
         if mode != ExportMode::Lossless && !self.loaded_media_has_video() {
             return;
         }
+        self.export_choices.mode = mode;
+        self.persist_prefs();
+        self.switch_export_mode(mode);
+    }
+
+    /// Changes the mode for the open file only.
+    fn switch_export_mode(&mut self, mode: ExportMode) {
         if self.export_mode != mode {
             let accuracy_changed = self.export_mode.cut_accuracy() != mode.cut_accuracy();
             self.export_mode = mode;
@@ -8313,16 +8322,17 @@ impl ShearApp {
         if self.active_export.is_some() || !self.available_encoders.supports_codec(codec) {
             return;
         }
-        self.user_chose_transcode_codec = true;
-        self.transcode_config.codec = codec;
+        self.choose_transcode(|choices| choices.codec = Some(codec));
     }
 
     fn set_transcode_quality(&mut self, quality: QualityLevel) {
         if self.active_export.is_some() {
             return;
         }
-        self.transcode_config.quality = quality;
-        self.transcode_config.size_limit_mb = None;
+        self.choose_transcode(|choices| {
+            choices.quality = quality;
+            choices.size_limit_mb = None;
+        });
         self.inspector.field_edit = None;
     }
 
@@ -8330,7 +8340,7 @@ impl ShearApp {
         if self.active_export.is_some() {
             return;
         }
-        self.transcode_config.size_limit_mb = limit;
+        self.choose_transcode(|choices| choices.size_limit_mb = limit);
         self.inspector.field_edit = None;
     }
 
@@ -8372,7 +8382,7 @@ impl ShearApp {
         };
         match ed.field {
             SheetField::SizeLimit => match ed.parse_mb() {
-                Ok(mb) => self.transcode_config.size_limit_mb = Some(mb),
+                Ok(mb) => self.choose_transcode(|choices| choices.size_limit_mb = Some(mb)),
                 Err(_) => return false,
             },
             SheetField::Crop => match self.typed_crop(ed) {
@@ -8396,22 +8406,21 @@ impl ShearApp {
         if self.active_export.is_some() {
             return;
         }
-        let (_, picture_h) = self.export_picture_dims();
-        self.transcode_config.max_resolution = cap.normalized(picture_h);
+        self.choose_transcode(|choices| choices.max_resolution = cap);
     }
 
     fn set_transcode_max_fps(&mut self, cap: FrameRateCap) {
         if self.active_export.is_some() {
             return;
         }
-        self.transcode_config.max_fps = cap;
+        self.choose_transcode(|choices| choices.max_fps = cap);
     }
 
     fn set_transcode_audio(&mut self, audio: TranscodeAudioMode) {
         if self.active_export.is_some() {
             return;
         }
-        self.transcode_config.audio = audio;
+        self.choose_transcode(|choices| choices.audio = audio);
     }
 
     fn set_export_speed(&mut self, speed: ExportSpeed) {
@@ -8550,7 +8559,7 @@ impl ShearApp {
             self.exit_full_screen(cx);
         }
         self.stop_preview_mode();
-        self.set_export_mode(ExportMode::Transcode);
+        self.switch_export_mode(ExportMode::Transcode);
         match self.saved_crop() {
             Some(edit) => self.push_crop(edit.turned_on(true)),
             None => self.set_crop_aspect(Some(CropAspect::Free)),
@@ -38611,5 +38620,213 @@ mod tests {
         let saved = index_media_full(&dest, &AtomicBool::new(false)).unwrap();
         assert_eq!((saved.video_width, saved.video_height), (360, 360));
         assert_eq!(saved.rotation_deg, 0);
+    }
+
+    /// Opens `media` as if the indexer and the encoder probe had both just answered.
+    fn open_indexed(
+        app: &gpui::Entity<ShearApp>,
+        cx: &mut gpui::VisualTestContext,
+        media: IndexedMedia,
+        encoders: AvailableEncoders,
+    ) {
+        std::fs::write(&media.path, b"").unwrap();
+        app.update(cx, |a, cx| {
+            let (index_tx, index_rx) = mpsc::channel();
+            let (encoder_tx, encoder_rx) = mpsc::channel();
+            a.index_rx = index_rx;
+            a.encoder_probe_rx = Some(encoder_rx);
+            assert!(a.open_media(media.path.clone()));
+            finish_replace_reload_with_media(a, &index_tx, media);
+            encoder_tx.send(encoders).unwrap();
+            assert!(a.poll_actors());
+            a.set_inspector_open(true);
+            a.inspector.select_tab(InspectorTab::Export);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    fn click_on(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+        let at = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not shown"))
+            .center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+    }
+
+    fn planned_name(app: &gpui::Entity<ShearApp>, cx: &gpui::VisualTestContext) -> String {
+        app.read_with(cx, |a, _| {
+            file_display_name(&a.planned_output_path().unwrap())
+        })
+    }
+
+    const ALL_ENCODERS: AvailableEncoders = AvailableEncoders {
+        h264_mf: true,
+        hevc_mf: true,
+        av1_mf: true,
+    };
+
+    #[gpui::test]
+    fn a_picked_mode_and_codec_stay_for_the_next_file(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let hevc =
+            |name| make_video_fixture(&dir.path().join(name), 1920, 1080, 30, "hevc", 0, false);
+        let (app, cx) = test_editor(cx);
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        open_indexed(&app, cx, hevc("one.mp4"), ALL_ENCODERS);
+        assert_eq!(planned_name(&app, cx), "one-cut.mp4");
+        click_on(cx, "exp-mode-1");
+        assert_eq!(planned_name(&app, cx), "one-hevc.mp4");
+        click_on(cx, "tc-codec-0");
+        assert_eq!(planned_name(&app, cx), "one-h264.mp4");
+
+        open_indexed(&app, cx, hevc("two.mp4"), ALL_ENCODERS);
+        assert_eq!(planned_name(&app, cx), "two-h264.mp4");
+    }
+
+    #[gpui::test]
+    fn without_a_picked_codec_each_file_keeps_its_own(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |a, _| a.set_export_mode(ExportMode::Transcode));
+        for (codec, name) in [
+            ("hevc", "clip-hevc.mp4"),
+            ("h264", "clip-h264.mp4"),
+            ("av1", "clip-av1.mp4"),
+            ("vp9", "clip-h264.mp4"),
+        ] {
+            let path = dir.path().join("clip.mp4");
+            let media = make_video_fixture(&path, 1920, 1080, 30, codec, 0, false);
+            open_indexed(&app, cx, media, ALL_ENCODERS);
+            assert_eq!(planned_name(&app, cx), name, "{codec}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_file_or_machine_that_cannot_use_a_pick_does_not_change_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let video = |name, height| {
+            let path = dir.path().join(name);
+            make_video_fixture(&path, height * 16 / 9, height, 30, "h264", 0, false)
+        };
+        let (app, cx) = test_editor(cx);
+        open_indexed(&app, cx, video("large.mp4", 1080), ALL_ENCODERS);
+        app.update(cx, |a, _| {
+            a.set_export_mode(ExportMode::Transcode);
+            a.set_transcode_codec(VideoCodecChoice::Hevc);
+            a.set_transcode_resolution(ResolutionCap::P720);
+        });
+        assert_eq!(planned_name(&app, cx), "large-720p-hevc.mp4");
+
+        for (name, planned) in [
+            ("song.flac", "song-cut.flac"),
+            ("talk.mp4", "talk-cut.flac"),
+        ] {
+            let audio = make_audio_only_fixture(&dir.path().join(name));
+            open_indexed(&app, cx, audio, ALL_ENCODERS);
+            assert!(app.read_with(cx, |a, _| a.export_mode == ExportMode::Lossless));
+            assert_eq!(planned_name(&app, cx), planned);
+            open_indexed(&app, cx, video("next.mp4", 1080), ALL_ENCODERS);
+            assert_eq!(planned_name(&app, cx), "next-720p-hevc.mp4", "after {name}");
+        }
+
+        open_indexed(&app, cx, video("small.mp4", 720), ALL_ENCODERS);
+        assert_eq!(planned_name(&app, cx), "small-hevc.mp4");
+        app.update(cx, |a, _| a.set_export_rotation(90));
+        assert_eq!(planned_name(&app, cx), "small-720p-hevc.mp4", "1280 tall");
+
+        open_indexed(
+            &app,
+            cx,
+            video("weak.mp4", 1080),
+            AvailableEncoders::default(),
+        );
+        assert_eq!(planned_name(&app, cx), "weak-720p.mp4", "H.264");
+        open_indexed(&app, cx, video("last.mp4", 1080), ALL_ENCODERS);
+        assert_eq!(planned_name(&app, cx), "last-720p-hevc.mp4");
+    }
+
+    #[gpui::test]
+    fn export_picks_are_saved_and_start_the_next_session(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("prefs.json");
+        let hevc =
+            |name| make_video_fixture(&dir.path().join(name), 3840, 2160, 60, "hevc", 0, false);
+        let (app, cx) = test_editor(cx);
+        cx.simulate_resize(size(px(1280.0), px(800.0)));
+        app.update(cx, |a, _| {
+            a.is_automated_run = false;
+            a.prefs_path.clone_from(&file);
+            a.recent_files_path = dir.path().join("recent.json");
+        });
+        open_indexed(&app, cx, hevc("one.mp4"), ALL_ENCODERS);
+        let saved = || UserPrefs::load_from_path(&file).export;
+        let mut picked = ExportChoices::default();
+        assert_eq!(saved(), picked, "opening a file picks nothing");
+
+        click_on(cx, "exp-mode-1");
+        picked.mode = ExportMode::Transcode;
+        assert_eq!(saved(), picked);
+        click_on(cx, "tc-codec-0");
+        picked.codec = Some(VideoCodecChoice::H264);
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| a.set_transcode_quality(QualityLevel::Compact));
+        picked.quality = QualityLevel::Compact;
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| a.set_transcode_resolution(ResolutionCap::P1080));
+        picked.max_resolution = ResolutionCap::P1080;
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| a.set_transcode_max_fps(FrameRateCap::Fps30));
+        picked.max_fps = FrameRateCap::Fps30;
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| a.set_transcode_audio(TranscodeAudioMode::Aac));
+        picked.audio = TranscodeAudioMode::Aac;
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| a.set_transcode_size_limit(NonZeroU32::new(10)));
+        picked.size_limit_mb = NonZeroU32::new(10);
+        assert_eq!(saved(), picked);
+        app.update(cx, |a, _| {
+            let mut editor = FieldEditor::open(SheetField::SizeLimit, None);
+            editor.insert_str("25");
+            a.inspector.field_edit = Some(editor);
+            assert!(a.commit_field_edit());
+        });
+        picked.size_limit_mb = NonZeroU32::new(25);
+        assert_eq!(saved(), picked);
+
+        let prefs = UserPrefs::load_from_path(&file);
+        let (next, cx) = cx.add_window_view(|window, cx| {
+            ShearApp::new(window, cx, Path::new(""), None, vec![], prefs)
+        });
+        open_indexed(&next, cx, hevc("two.mp4"), ALL_ENCODERS);
+        next.read_with(cx, |a, _| {
+            assert_eq!(a.export_mode, ExportMode::Transcode);
+            assert_eq!(
+                a.transcode_config,
+                TranscodeConfig {
+                    codec: VideoCodecChoice::H264,
+                    quality: QualityLevel::Compact,
+                    size_limit_mb: NonZeroU32::new(25),
+                    max_resolution: ResolutionCap::P1080,
+                    max_fps: FrameRateCap::Fps30,
+                    audio: TranscodeAudioMode::Aac,
+                }
+            );
+        });
+        assert_eq!(planned_name(&next, cx), "two-25mb.mp4");
+    }
+
+    #[gpui::test]
+    fn cropping_one_clip_does_not_re_encode_the_next(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let video =
+            |name| make_video_fixture(&dir.path().join(name), 1280, 720, 30, "h264", 0, false);
+        let (app, cx) = test_editor(cx);
+        open_indexed(&app, cx, video("one.mp4"), ALL_ENCODERS);
+        cx.simulate_keystrokes("c");
+        assert_eq!(planned_name(&app, cx), "one-h264.mp4");
+        open_indexed(&app, cx, video("two.mp4"), ALL_ENCODERS);
+        assert_eq!(planned_name(&app, cx), "two-cut.mp4");
     }
 }
