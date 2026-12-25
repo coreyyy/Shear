@@ -3,7 +3,7 @@
 ; Windows 11 25H2/26H2 Administrator Protection and interactive Sparse Package registration.
 
 #define MyAppName "Shear"
-#define MyAppVersion "0.1.4"
+#define MyAppVersion "0.1.5"
 #define MyAppPublisher "Shear Contributors"
 #define MyAppExeName "shear.exe"
 #ifndef StageDir
