@@ -1,5 +1,13 @@
 use std::ffi::OsStr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+
+use shear_domain::{
+    ExportChoices, ExportMode, FrameRateCap, QualityLevel, ResolutionCap, TranscodeAudioMode,
+    VideoCodecChoice,
+};
+
+use crate::state::MAX_SIZE_LIMIT_MB;
 
 pub const DEFAULT_VOLUME: f64 = 0.75;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -133,6 +141,100 @@ impl ExportFolder {
     }
 }
 
+/// How a remembered export choice is written in `prefs.json`.
+trait ExportToken: Copy + Default + 'static {
+    const CHOICES: &'static [Self];
+
+    fn name(self) -> &'static str;
+
+    fn from_name(name: &str) -> Self {
+        Self::CHOICES
+            .iter()
+            .copied()
+            .find(|choice| choice.name() == name)
+            .unwrap_or_default()
+    }
+}
+
+impl ExportToken for ExportMode {
+    const CHOICES: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+            Self::Transcode => "reencode",
+        }
+    }
+}
+
+impl ExportToken for Option<VideoCodecChoice> {
+    const CHOICES: &'static [Self] = &[
+        None,
+        Some(VideoCodecChoice::H264),
+        Some(VideoCodecChoice::Hevc),
+        Some(VideoCodecChoice::Av1),
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            None => "source",
+            Some(VideoCodecChoice::H264) => "h264",
+            Some(VideoCodecChoice::Hevc) => "hevc",
+            Some(VideoCodecChoice::Av1) => "av1",
+        }
+    }
+}
+
+impl ExportToken for QualityLevel {
+    const CHOICES: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Balanced => "balanced",
+            Self::High => "high",
+        }
+    }
+}
+
+impl ExportToken for ResolutionCap {
+    const CHOICES: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::P1440 => "1440p",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+            Self::P480 => "480p",
+        }
+    }
+}
+
+impl ExportToken for FrameRateCap {
+    const CHOICES: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Fps60 => "60",
+            Self::Fps30 => "30",
+        }
+    }
+}
+
+impl ExportToken for TranscodeAudioMode {
+    const CHOICES: &'static [Self] = &Self::ALL;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::AutoPassthru => "auto",
+            Self::Aac => "aac",
+            Self::Mute => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     pub theme: ThemeChoice,
@@ -151,6 +253,7 @@ pub struct UserPrefs {
     pub snap_to_keyframes: bool,
     pub last_export_dir: Option<PathBuf>,
     pub settings: Settings,
+    pub export: ExportChoices,
 }
 
 impl Default for UserPrefs {
@@ -164,6 +267,7 @@ impl Default for UserPrefs {
             snap_to_keyframes: false,
             last_export_dir: None,
             settings: Settings::default(),
+            export: ExportChoices::default(),
         }
     }
 }
@@ -198,14 +302,20 @@ impl UserPrefs {
                 .last_export_dir
                 .filter(|dir| !dir.as_os_str().is_empty()),
             settings: self.settings,
+            export: self.export,
         }
     }
 
     #[must_use]
     pub fn summary(&self) -> String {
+        let export = &self.export;
+        let size_limit = export
+            .size_limit_mb
+            .map_or_else(|| "off".to_owned(), |mb| format!("{mb}mb"));
         format!(
             "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0} theme={} \
-             export_folder={} strip_metadata={} jump_step={}",
+             export_folder={} strip_metadata={} jump_step={} \
+             export=mode:{},codec:{},quality:{},limit:{size_limit},res:{},fps:{},audio:{}",
             self.volume,
             self.muted,
             self.inspector_open,
@@ -214,7 +324,13 @@ impl UserPrefs {
             self.settings.theme.name(),
             self.settings.export_folder.name(),
             self.settings.strip_metadata,
-            self.settings.jump_step.name()
+            self.settings.jump_step.name(),
+            export.mode.name(),
+            export.codec.name(),
+            export.quality.name(),
+            export.max_resolution.name(),
+            export.max_fps.name(),
+            export.audio.name()
         )
     }
 
@@ -237,6 +353,19 @@ impl UserPrefs {
         if let ExportFolder::Fixed(dir) = &p.settings.export_folder {
             out.push_str(",\n  \"export_folder_path\": ");
             push_json_escaped_string(&mut out, &dir.to_string_lossy());
+        }
+        for (key, name) in [
+            ("export_mode", p.export.mode.name()),
+            ("export_codec", p.export.codec.name()),
+            ("export_quality", p.export.quality.name()),
+            ("export_max_resolution", p.export.max_resolution.name()),
+            ("export_max_fps", p.export.max_fps.name()),
+            ("export_audio", p.export.audio.name()),
+        ] {
+            out.push_str(&format!(",\n  \"{key}\": \"{name}\""));
+        }
+        if let Some(mb) = p.export.size_limit_mb {
+            out.push_str(&format!(",\n  \"export_size_limit_mb\": {mb}"));
         }
         if let Some(dir) = &p.last_export_dir {
             out.push_str(",\n  \"last_export_dir\": ");
@@ -289,6 +418,17 @@ impl UserPrefs {
                 }
                 "export_folder" => export_folder = parser.parse_name_or_skip()?,
                 "export_folder_path" => export_folder_path = parser.parse_string()?,
+                "export_mode" => prefs.export.mode = parser.parse_export_token()?,
+                "export_codec" => prefs.export.codec = parser.parse_export_token()?,
+                "export_quality" => prefs.export.quality = parser.parse_export_token()?,
+                "export_size_limit_mb" => {
+                    prefs.export.size_limit_mb = parser.parse_size_limit_or_skip()?;
+                }
+                "export_max_resolution" => {
+                    prefs.export.max_resolution = parser.parse_export_token()?;
+                }
+                "export_max_fps" => prefs.export.max_fps = parser.parse_export_token()?,
+                "export_audio" => prefs.export.audio = parser.parse_export_token()?,
                 _ => parser.skip_value(0)?,
             }
 
@@ -489,6 +629,19 @@ impl<'a> JsonParser<'a> {
         Ok(String::new())
     }
 
+    fn parse_export_token<T: ExportToken>(&mut self) -> Result<T, &'static str> {
+        Ok(T::from_name(&self.parse_name_or_skip()?))
+    }
+
+    fn parse_size_limit_or_skip(&mut self) -> Result<Option<NonZeroU32>, &'static str> {
+        let start = self.pos;
+        self.skip_value(0)?;
+        Ok(std::str::from_utf8(&self.src[start..self.pos])
+            .ok()
+            .and_then(|raw| raw.parse::<NonZeroU32>().ok())
+            .filter(|mb| mb.get() <= MAX_SIZE_LIMIT_MB))
+    }
+
     fn parse_bool(&mut self) -> Result<bool, &'static str> {
         if self.src[self.pos..].starts_with(b"true") {
             self.pos += 4;
@@ -501,7 +654,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_f64(&mut self) -> Result<f64, &'static str> {
+    fn parse_number(&mut self) -> Result<&'a str, &'static str> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -537,9 +690,14 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let slice =
-            std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| "invalid number utf-8")?;
-        let val = slice.parse::<f64>().map_err(|_| "invalid f64 number")?;
+        std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| "invalid number utf-8")
+    }
+
+    fn parse_f64(&mut self) -> Result<f64, &'static str> {
+        let val = self
+            .parse_number()?
+            .parse::<f64>()
+            .map_err(|_| "invalid f64 number")?;
         if !val.is_finite() {
             return Err("non-finite JSON number");
         }
@@ -569,7 +727,7 @@ impl<'a> JsonParser<'a> {
                 }
             }
             Some(b'-' | b'0'..=b'9') => {
-                let _ = self.parse_f64()?;
+                let _ = self.parse_number()?;
                 Ok(())
             }
             Some(b'[') => {
@@ -641,6 +799,15 @@ mod tests {
                 strip_metadata: true,
                 jump_step: JumpStep::Thirty,
             },
+            export: ExportChoices {
+                mode: ExportMode::Transcode,
+                codec: Some(VideoCodecChoice::H264),
+                quality: QualityLevel::Compact,
+                size_limit_mb: NonZeroU32::new(MAX_SIZE_LIMIT_MB),
+                max_resolution: ResolutionCap::P1080,
+                max_fps: FrameRateCap::Fps30,
+                audio: TranscodeAudioMode::Mute,
+            },
         };
         let encoded = custom.to_json();
         let decoded = UserPrefs::from_json(&encoded).expect("valid prefs JSON");
@@ -690,6 +857,7 @@ mod tests {
             snap_to_keyframes: true,
             last_export_dir: None,
             settings: Settings::default(),
+            export: ExportChoices::default(),
         }
         .clamped();
         assert_eq!(non_finite.volume, DEFAULT_VOLUME);
@@ -723,6 +891,7 @@ mod tests {
                     theme: ThemeChoice::Dark,
                     ..Settings::default()
                 },
+                export: ExportChoices::default(),
             }
         );
     }
@@ -786,6 +955,7 @@ mod tests {
             snap_to_keyframes: true,
             last_export_dir: None,
             settings: Settings::default(),
+            export: ExportChoices::default(),
         };
         first.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), first);
@@ -799,6 +969,7 @@ mod tests {
             snap_to_keyframes: false,
             last_export_dir: None,
             settings: Settings::default(),
+            export: ExportChoices::default(),
         };
         second.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), second);
@@ -844,6 +1015,95 @@ mod tests {
     }
 
     #[test]
+    fn every_export_choice_comes_back_from_the_file() {
+        fn check<T: ExportToken>(set: fn(&mut ExportChoices, T)) {
+            for &choice in T::CHOICES {
+                let mut prefs = UserPrefs::default();
+                set(&mut prefs.export, choice);
+                let raw = prefs.to_json();
+                assert_eq!(UserPrefs::from_json(&raw).unwrap(), prefs, "{raw}");
+            }
+        }
+        check(|export, mode| export.mode = mode);
+        check(|export, codec| export.codec = codec);
+        check(|export, quality| export.quality = quality);
+        check(|export, cap| export.max_resolution = cap);
+        check(|export, cap| export.max_fps = cap);
+        check(|export, audio| export.audio = audio);
+    }
+
+    #[test]
+    fn a_bad_export_choice_costs_only_itself() {
+        const PICKS: [(&str, &str); 7] = [
+            ("export_mode", r#""reencode""#),
+            ("export_codec", r#""h264""#),
+            ("export_quality", r#""compact""#),
+            ("export_size_limit_mb", "25"),
+            ("export_max_resolution", r#""720p""#),
+            ("export_max_fps", r#""30""#),
+            ("export_audio", r#""off""#),
+        ];
+        let load = |bad_key: &str, bad: &str| {
+            let fields: String = PICKS
+                .iter()
+                .map(|&(key, good)| {
+                    let value = if key == bad_key { bad } else { good };
+                    format!(r#""{key}": {value}, "#)
+                })
+                .collect();
+            let raw = format!(r#"{{{fields}"volume": 0.35}}"#);
+            let prefs = UserPrefs::from_json(&raw).unwrap_or_else(|e| panic!("{e}: {raw}"));
+            assert_eq!(prefs.volume, 0.35, "{raw}");
+            prefs.export
+        };
+        let picked = ExportChoices {
+            mode: ExportMode::Transcode,
+            codec: Some(VideoCodecChoice::H264),
+            quality: QualityLevel::Compact,
+            size_limit_mb: NonZeroU32::new(25),
+            max_resolution: ResolutionCap::P720,
+            max_fps: FrameRateCap::Fps30,
+            audio: TranscodeAudioMode::Mute,
+        };
+        assert_eq!(load("", ""), picked);
+
+        let without = |key: &str| {
+            let mut left = picked;
+            let default = ExportChoices::default();
+            match key {
+                "export_mode" => left.mode = default.mode,
+                "export_codec" => left.codec = default.codec,
+                "export_quality" => left.quality = default.quality,
+                "export_size_limit_mb" => left.size_limit_mb = default.size_limit_mb,
+                "export_max_resolution" => left.max_resolution = default.max_resolution,
+                "export_max_fps" => left.max_fps = default.max_fps,
+                "export_audio" => left.audio = default.audio,
+                _ => unreachable!(),
+            }
+            left
+        };
+        for (key, _) in PICKS {
+            for bad in [
+                r#""vp10""#,
+                "1",
+                "1e999",
+                "true",
+                "null",
+                "[25]",
+                r#"{"a": 1}"#,
+            ] {
+                if (key, bad) != ("export_size_limit_mb", "1") {
+                    assert_eq!(load(key, bad), without(key), "{key}: {bad}");
+                }
+            }
+        }
+        for bad in ["0", "-25", "25.5", "10000", "4294967321", r#""25""#] {
+            let key = "export_size_limit_mb";
+            assert_eq!(load(key, bad), without(key), "{bad}");
+        }
+    }
+
+    #[test]
     fn export_folder_resolves_to_a_folder_or_beside_the_source() {
         let here = std::env::temp_dir();
         let last = Path::new(r"D:\Renders");
@@ -871,12 +1131,18 @@ mod tests {
                 strip_metadata: true,
                 jump_step: JumpStep::One,
             },
+            export: ExportChoices {
+                mode: ExportMode::Transcode,
+                size_limit_mb: NonZeroU32::new(25),
+                ..ExportChoices::default()
+            },
             ..UserPrefs::default()
         };
         assert_eq!(
             prefs.summary(),
             "volume=0.75 muted=false inspector_open=true window=1280x800 theme=system \
-             export_folder=fixed strip_metadata=true jump_step=1"
+             export_folder=fixed strip_metadata=true jump_step=1 \
+             export=mode:reencode,codec:source,quality:high,limit:25mb,res:source,fps:source,audio:auto"
         );
     }
 
