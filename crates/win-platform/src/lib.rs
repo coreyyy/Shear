@@ -4,6 +4,7 @@ pub mod commit;
 pub mod context_menu;
 pub mod diagnostics;
 pub mod dialogs;
+pub mod https;
 pub mod ipc;
 pub mod taskbar;
 pub mod window;
