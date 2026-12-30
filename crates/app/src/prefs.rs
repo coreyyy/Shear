@@ -8,6 +8,7 @@ use shear_domain::{
 };
 
 use crate::state::MAX_SIZE_LIMIT_MB;
+use crate::updates::{UpdateHistory, Version};
 
 pub const DEFAULT_VOLUME: f64 = 0.75;
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
@@ -241,6 +242,7 @@ pub struct Settings {
     pub export_folder: ExportFolder,
     pub strip_metadata: bool,
     pub jump_step: JumpStep,
+    pub check_for_updates: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -254,6 +256,7 @@ pub struct UserPrefs {
     pub last_export_dir: Option<PathBuf>,
     pub settings: Settings,
     pub export: ExportChoices,
+    pub updates: UpdateHistory,
 }
 
 impl Default for UserPrefs {
@@ -268,6 +271,7 @@ impl Default for UserPrefs {
             last_export_dir: None,
             settings: Settings::default(),
             export: ExportChoices::default(),
+            updates: UpdateHistory::default(),
         }
     }
 }
@@ -303,6 +307,7 @@ impl UserPrefs {
                 .filter(|dir| !dir.as_os_str().is_empty()),
             settings: self.settings,
             export: self.export,
+            updates: self.updates,
         }
     }
 
@@ -314,7 +319,7 @@ impl UserPrefs {
             .map_or_else(|| "off".to_owned(), |mb| format!("{mb}mb"));
         format!(
             "volume={:.2} muted={} inspector_open={} window={:.0}x{:.0} theme={} \
-             export_folder={} strip_metadata={} jump_step={} \
+             export_folder={} strip_metadata={} jump_step={} check_for_updates={} \
              export=mode:{},codec:{},quality:{},limit:{size_limit},res:{},fps:{},audio:{}",
             self.volume,
             self.muted,
@@ -325,6 +330,7 @@ impl UserPrefs {
             self.settings.export_folder.name(),
             self.settings.strip_metadata,
             self.settings.jump_step.name(),
+            self.settings.check_for_updates,
             export.mode.name(),
             export.codec.name(),
             export.quality.name(),
@@ -338,7 +344,7 @@ impl UserPrefs {
     pub fn to_json(&self) -> String {
         let p = self.clone().clamped();
         let mut out = format!(
-            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {},\n  \"theme\": \"{}\",\n  \"strip_metadata\": {},\n  \"jump_step\": \"{}\",\n  \"export_folder\": \"{}\"",
+            "{{\n  \"volume\": {},\n  \"muted\": {},\n  \"window_width\": {},\n  \"window_height\": {},\n  \"inspector_open\": {},\n  \"snap_to_keyframes\": {},\n  \"theme\": \"{}\",\n  \"strip_metadata\": {},\n  \"jump_step\": \"{}\",\n  \"check_for_updates\": {},\n  \"export_folder\": \"{}\"",
             p.volume,
             p.muted,
             p.window_width,
@@ -348,6 +354,7 @@ impl UserPrefs {
             p.settings.theme.name(),
             p.settings.strip_metadata,
             p.settings.jump_step.name(),
+            p.settings.check_for_updates,
             p.settings.export_folder.name()
         );
         if let ExportFolder::Fixed(dir) = &p.settings.export_folder {
@@ -370,6 +377,12 @@ impl UserPrefs {
         if let Some(dir) = &p.last_export_dir {
             out.push_str(",\n  \"last_export_dir\": ");
             push_json_escaped_string(&mut out, &dir.to_string_lossy());
+        }
+        if let Some(at) = p.updates.last_check {
+            out.push_str(&format!(",\n  \"last_update_check\": {at}"));
+        }
+        if let Some(version) = p.updates.dismissed {
+            out.push_str(&format!(",\n  \"dismissed_update\": \"{version}\""));
         }
         out.push_str("\n}\n");
         out
@@ -429,6 +442,16 @@ impl UserPrefs {
                 }
                 "export_max_fps" => prefs.export.max_fps = parser.parse_export_token()?,
                 "export_audio" => prefs.export.audio = parser.parse_export_token()?,
+                // Only a plain `true` may let Shear use the network by itself.
+                "check_for_updates" => {
+                    prefs.settings.check_for_updates = parser.parse_raw()? == "true";
+                }
+                "last_update_check" => {
+                    prefs.updates.last_check = parser.parse_raw()?.parse().ok();
+                }
+                "dismissed_update" => {
+                    prefs.updates.dismissed = Version::parse(&parser.parse_name_or_skip()?);
+                }
                 _ => parser.skip_value(0)?,
             }
 
@@ -633,12 +656,18 @@ impl<'a> JsonParser<'a> {
         Ok(T::from_name(&self.parse_name_or_skip()?))
     }
 
-    fn parse_size_limit_or_skip(&mut self) -> Result<Option<NonZeroU32>, &'static str> {
+    /// The next value as written, whatever its type.
+    fn parse_raw(&mut self) -> Result<&'a str, &'static str> {
         let start = self.pos;
         self.skip_value(0)?;
-        Ok(std::str::from_utf8(&self.src[start..self.pos])
+        std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| "invalid utf-8 in value")
+    }
+
+    fn parse_size_limit_or_skip(&mut self) -> Result<Option<NonZeroU32>, &'static str> {
+        Ok(self
+            .parse_raw()?
+            .parse::<NonZeroU32>()
             .ok()
-            .and_then(|raw| raw.parse::<NonZeroU32>().ok())
             .filter(|mb| mb.get() <= MAX_SIZE_LIMIT_MB))
     }
 
@@ -798,6 +827,7 @@ mod tests {
                 export_folder: ExportFolder::NextToSource,
                 strip_metadata: true,
                 jump_step: JumpStep::Thirty,
+                check_for_updates: true,
             },
             export: ExportChoices {
                 mode: ExportMode::Transcode,
@@ -807,6 +837,10 @@ mod tests {
                 max_resolution: ResolutionCap::P1080,
                 max_fps: FrameRateCap::Fps30,
                 audio: TranscodeAudioMode::Mute,
+            },
+            updates: UpdateHistory {
+                last_check: Some(1_798_668_944),
+                dismissed: Version::parse("0.1.10"),
             },
         };
         let encoded = custom.to_json();
@@ -858,6 +892,7 @@ mod tests {
             last_export_dir: None,
             settings: Settings::default(),
             export: ExportChoices::default(),
+            updates: UpdateHistory::default(),
         }
         .clamped();
         assert_eq!(non_finite.volume, DEFAULT_VOLUME);
@@ -892,6 +927,7 @@ mod tests {
                     ..Settings::default()
                 },
                 export: ExportChoices::default(),
+                updates: UpdateHistory::default(),
             }
         );
     }
@@ -956,6 +992,7 @@ mod tests {
             last_export_dir: None,
             settings: Settings::default(),
             export: ExportChoices::default(),
+            updates: UpdateHistory::default(),
         };
         first.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), first);
@@ -970,6 +1007,7 @@ mod tests {
             last_export_dir: None,
             settings: Settings::default(),
             export: ExportChoices::default(),
+            updates: UpdateHistory::default(),
         };
         second.save_to_path(&path).unwrap();
         assert_eq!(UserPrefs::load_from_path(&path), second);
@@ -1104,6 +1142,85 @@ mod tests {
     }
 
     #[test]
+    fn update_checks_stay_off_until_someone_turns_them_on() {
+        assert!(!UserPrefs::default().settings.check_for_updates);
+        let saved_by_0_1_5 = r#"{
+            "volume": 0.35,
+            "muted": false,
+            "window_width": 1280,
+            "window_height": 800,
+            "inspector_open": true,
+            "snap_to_keyframes": false,
+            "theme": "light",
+            "strip_metadata": true,
+            "jump_step": "10",
+            "export_folder": "last_used",
+            "export_mode": "reencode",
+            "export_codec": "h264",
+            "export_quality": "high",
+            "export_max_resolution": "source",
+            "export_max_fps": "source",
+            "export_audio": "auto"
+        }"#;
+        for older in ["{}", saved_by_0_1_5] {
+            let prefs = UserPrefs::from_json(older).unwrap();
+            assert!(!prefs.settings.check_for_updates, "{older}");
+            assert_eq!(prefs.updates, UpdateHistory::default(), "{older}");
+        }
+        let upgraded = UserPrefs::from_json(saved_by_0_1_5).unwrap();
+        assert_eq!(upgraded.settings.theme, ThemeChoice::Light);
+        assert!(upgraded.settings.strip_metadata);
+        assert_eq!(upgraded.export.mode, ExportMode::Transcode);
+    }
+
+    #[test]
+    fn a_bad_update_value_costs_only_itself() {
+        let load = |on: &str, last_check: &str, dismissed: &str| {
+            let raw = format!(
+                r#"{{"check_for_updates": {on}, "last_update_check": {last_check},
+                    "dismissed_update": {dismissed}, "volume": 0.35}}"#
+            );
+            let prefs = UserPrefs::from_json(&raw).unwrap_or_else(|e| panic!("{e}: {raw}"));
+            assert_eq!(prefs.volume, 0.35, "{raw}");
+            let UpdateHistory {
+                last_check,
+                dismissed,
+            } = prefs.updates;
+            (prefs.settings.check_for_updates, last_check, dismissed)
+        };
+        let version = Version::parse("0.1.6");
+        assert!(version.is_some());
+        let good = ("true", "1798668944", r#""0.1.6""#);
+        let read = (true, Some(1_798_668_944), version);
+        assert_eq!(load(good.0, good.1, good.2), read);
+
+        for bad in [r#""true""#, "1", "null", "[true]", r#"{"on": true}"#] {
+            assert_eq!(load(bad, good.1, good.2), (false, read.1, read.2), "{bad}");
+        }
+        for bad in [
+            r#""1798668944""#,
+            "-1",
+            "1.5",
+            "1e9",
+            "99999999999999999999",
+            "null",
+            "[1]",
+        ] {
+            assert_eq!(load(good.0, bad, good.2), (true, None, read.2), "{bad}");
+        }
+        for bad in [
+            r#""0.1""#,
+            r#""v0.1.6""#,
+            r#""0.1.6 ""#,
+            "0.1",
+            "null",
+            "[]",
+        ] {
+            assert_eq!(load(good.0, good.1, bad), (true, read.1, None), "{bad}");
+        }
+    }
+
+    #[test]
     fn export_folder_resolves_to_a_folder_or_beside_the_source() {
         let here = std::env::temp_dir();
         let last = Path::new(r"D:\Renders");
@@ -1130,6 +1247,7 @@ mod tests {
                 export_folder: ExportFolder::Fixed(r"C:\Users\alice\Exports".into()),
                 strip_metadata: true,
                 jump_step: JumpStep::One,
+                check_for_updates: false,
             },
             export: ExportChoices {
                 mode: ExportMode::Transcode,
@@ -1141,7 +1259,7 @@ mod tests {
         assert_eq!(
             prefs.summary(),
             "volume=0.75 muted=false inspector_open=true window=1280x800 theme=system \
-             export_folder=fixed strip_metadata=true jump_step=1 \
+             export_folder=fixed strip_metadata=true jump_step=1 check_for_updates=false \
              export=mode:reencode,codec:source,quality:high,limit:25mb,res:source,fps:source,audio:auto"
         );
     }

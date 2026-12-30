@@ -484,9 +484,12 @@ fn summarize_media_dlls(bin_dir: Option<&Path>) -> String {
 pub fn build_diagnostics_report(ctx: &RuntimeDiagnosticsContext) -> String {
     let ts = format_utc_timestamp(SystemTime::now());
     let mut out = String::new();
-    out.push_str("=== Shear Offline Diagnostics Report ===\n");
+    out.push_str("=== Shear Diagnostics Report ===\n");
     out.push_str(&format!("generated_utc: {ts}\n"));
-    out.push_str("telemetry: disabled (zero network requests, 100% offline)\n");
+    out.push_str("telemetry: none\n");
+    out.push_str(
+        "network: only to ask GitHub for the latest version, when clicked or turned on in Settings\n",
+    );
     out.push_str(&format_crash_header());
     if let Some(dpi) = ctx.dpi_scale_pct {
         out.push_str(&format!("dpi_scale_pct: {dpi}%\n"));
@@ -674,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_diagnostics_report_contains_required_sections_and_no_pii() {
+    fn diagnostics_report_contains_required_sections_and_no_pii() {
         let ctx = RuntimeDiagnosticsContext {
             media_bin_dir: None,
             active_vo: "gpu-next".to_owned(),
@@ -685,8 +688,9 @@ mod tests {
             encoders_summary: Some("h264_mf=true hevc_mf=true av1_mf=false".to_owned()),
         };
         let report = build_diagnostics_report(&ctx);
-        assert!(report.contains("=== Shear Offline Diagnostics Report ==="));
-        assert!(report.contains("telemetry: disabled"));
+        assert!(report.contains("=== Shear Diagnostics Report ==="));
+        assert!(report.contains("telemetry: none"));
+        assert!(report.contains("network: only to ask GitHub for the latest version"));
         assert!(report.contains("version: "));
         assert!(report.contains("os: "));
         assert!(report.contains("playback_decoder: Software"));

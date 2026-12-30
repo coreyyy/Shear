@@ -4515,6 +4515,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "raw-window-handle",
+ "serde_json",
  "shear-domain",
  "shear-media",
  "shear-win-platform",

@@ -20,4 +20,13 @@ Signed Windows artifacts include:
 
 ## Privacy policy
 
-Shear performs zero telemetry, zero analytics, and zero background network requests. The application operates fully offline on local media files.
+Shear has no telemetry and no analytics, and it edits your media files entirely on your computer.
+
+Shear uses the network for one thing: asking GitHub whether a newer version of Shear has been released. It does this only:
+
+- when you click **Check for updates** in Settings, or
+- after Shear starts, at most once a day, if you turn on **Check automatically** in Settings. This is off by default.
+
+The request goes to GitHub's public API over HTTPS. It contains no identifiers and nothing about you, your computer, or your files. As with any web request, GitHub can see your IP address, which is covered by the [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+
+Shear does not download or install updates. If a newer version exists, it tells you and can open the release page in your browser.

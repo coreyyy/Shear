@@ -37,6 +37,8 @@ Grab the latest build from [Releases](https://github.com/coreyyy/Shear/releases)
 
 Requires Windows 11 x64 with a Direct3D 11 GPU. Everything else is bundled—no separate FFmpeg or VC++ Redistributable install needed.
 
+Shear works offline and collects no data. It contacts GitHub only to look for a newer version, when you click **Check for updates** in Settings or turn on the automatic check there. It never downloads or installs updates by itself. See the [privacy policy](CODE_SIGNING_POLICY.md#privacy-policy).
+
 ## Performance
 
 Measured against LosslessCut 3.70.2 on a 60 s 1080p60 clip (5-run medians):
