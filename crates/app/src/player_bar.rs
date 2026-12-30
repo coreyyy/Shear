@@ -243,7 +243,7 @@ impl Render for PlayerBar {
             return div().id("player-bar-root").size_full();
         };
         let track_bounds = self.track.get();
-        let (playhead_sec, duration_sec, is_paused, visible, restore_error, seek_data, preview) = {
+        let (playhead_sec, duration_sec, is_paused, opacity, restore_error, seek_data, preview) = {
             let a = app.read(cx);
             let hover_x = a
                 .seek_hover_x()
@@ -258,7 +258,7 @@ impl Render for PlayerBar {
                 a.playhead_sec,
                 a.duration_sec,
                 a.is_paused,
-                self.scrubbing || a.player_bar_visible(),
+                a.player_bar_opacity(),
                 a.full_screen_restore_error().map(str::to_owned),
                 a.seek_track_data(
                     TimelinePalette::from_theme(&theme),
@@ -356,7 +356,12 @@ impl Render for PlayerBar {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.finish_scrub(cx)),
             )
-            .when(visible, |root| {
+            // A press on the fading bar brings it back, and still does what it was aimed at.
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.with_app(cx, |a, cx| a.note_full_screen_activity(cx));
+            }))
+            .opacity(opacity.unwrap_or(0.0))
+            .when(opacity.is_some(), |root| {
                 root.when_some(preview, |root, (x, sec, thumb)| {
                     let tc = format_timecode(sec);
                     let sel = format!("player-bar-preview-time:{tc}");

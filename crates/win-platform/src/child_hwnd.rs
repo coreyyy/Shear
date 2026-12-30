@@ -84,6 +84,53 @@ pub enum FullScreenInput {
     CloseRequested,
 }
 
+/// How far the pointer may drift, in logical pixels on either axis, before the hidden cursor and
+/// player bar come back.
+#[cfg(any(windows, test))]
+const REVEAL_DISTANCE: f32 = 2.0;
+
+/// Tells real pointer movement from the moves Windows sends when a window appears or disappears
+/// under a still pointer, and from jitter while the cursor is hidden. Screen positions, in
+/// physical pixels, so the popup and the player bar share one view of the pointer.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, Default)]
+struct PointerTracker {
+    last: Option<(i32, i32)>,
+    /// Where the pointer was when the cursor was hidden, and how far it may drift from there.
+    hidden: Option<((i32, i32), i32)>,
+}
+
+#[cfg(any(windows, test))]
+impl PointerTracker {
+    fn is_hidden(&self) -> bool {
+        self.hidden.is_some()
+    }
+
+    fn hide(&mut self, at: Option<(i32, i32)>, reveal_px: i32) {
+        self.last = at.or(self.last);
+        self.hidden = Some((self.last.unwrap_or_default(), reveal_px));
+    }
+
+    fn show(&mut self, at: Option<(i32, i32)>) {
+        self.last = at.or(self.last);
+        self.hidden = None;
+    }
+
+    /// Records a move to `at` and returns whether it counts. While hidden, only a move past the
+    /// reveal distance does, and it ends the hiding.
+    fn moved(&mut self, at: (i32, i32)) -> bool {
+        let previous = self.last.replace(at);
+        if let Some(((x, y), reveal_px)) = self.hidden {
+            if (at.0 - x).abs().max((at.1 - y).abs()) <= reveal_px {
+                return false;
+            }
+            self.hidden = None;
+            return true;
+        }
+        previous != Some(at)
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::cell::{Cell, RefCell};
@@ -107,25 +154,100 @@ mod win_impl {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_OWNER, GWLP_HWNDPARENT,
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowRect, HTTRANSPARENT,
-        HWND_NOTOPMOST, IsWindow, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetParent, SetWindowLongPtrW,
-        SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SYSKEYDOWN,
-        WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DISABLED,
-        WS_POPUP, WS_VISIBLE,
+        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindow, GetWindowRect, HTCLIENT,
+        HTTRANSPARENT, HWND_NOTOPMOST, IDC_ARROW, IsWindow, LoadCursorW, RegisterClassW,
+        SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursor,
+        SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SystemParametersInfoW, WINDOW_EX_STYLE, WM_CLOSE, WM_DPICHANGED, WM_KEYDOWN,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR,
+        WM_SYSKEYDOWN, WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+        WS_DISABLED, WS_POPUP, WS_VISIBLE, WindowFromPoint,
     };
-    use windows::core::PCWSTR;
+    use windows::core::{BOOL, PCWSTR};
 
-    use super::FullScreenInput;
+    use super::{FullScreenInput, PointerTracker};
     use crate::PlatformError;
 
     thread_local! {
         // The popup lives on the UI thread, so its window procedure and the app share this queue.
         static POPUP_INPUT: RefCell<Vec<FullScreenInput>> = const { RefCell::new(Vec::new()) };
-        // Windows sends a mouse move with an unchanged position whenever a window appears or
-        // disappears under the cursor. Only a real move counts as activity.
-        static LAST_MOUSE_POS: Cell<isize> = const { Cell::new(-1) };
+        // Fed by the popup and the player bar, which take turns under the pointer.
+        static POINTER: Cell<PointerTracker> = const {
+            Cell::new(PointerTracker {
+                last: None,
+                hidden: None,
+            })
+        };
+    }
+
+    fn with_pointer<R>(f: impl FnOnce(&mut PointerTracker) -> R) -> R {
+        let mut pointer = POINTER.get();
+        let result = f(&mut pointer);
+        POINTER.set(pointer);
+        result
+    }
+
+    /// The pointer's screen position now, or the last one a mouse message reported if Windows
+    /// refuses to say, as it does while another desktop such as a UAC prompt has the input.
+    fn pointer_position() -> Option<POINT> {
+        let mut at = POINT::default();
+        // SAFETY: Reads the cursor position into a live local.
+        match unsafe { GetCursorPos(&mut at) } {
+            Ok(()) => Some(at),
+            Err(_) => with_pointer(|p| p.last).map(|(x, y)| POINT { x, y }),
+        }
+    }
+
+    /// The screen position a client mouse message reports.
+    fn message_position(hwnd: HWND, lparam: LPARAM) -> (i32, i32) {
+        let mut at = POINT {
+            x: i32::from(lparam.0 as i16),
+            y: i32::from((lparam.0 >> 16) as i16),
+        };
+        // SAFETY: Converts a point with a live window's origin.
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut at);
+        }
+        (at.x, at.y)
+    }
+
+    /// Draws the cursor the popup wants: an arrow, or none while hidden. `SetCursor` only
+    /// changes what is drawn until another window sets its own, so nothing outlives the popup.
+    fn apply_popup_cursor() {
+        // SAFETY: Loads a shared system cursor, which is never freed, and sets it.
+        unsafe {
+            let cursor = if with_pointer(|p| p.is_hidden()) {
+                None
+            } else {
+                LoadCursorW(None, IDC_ARROW).ok()
+            };
+            SetCursor(cursor);
+        }
+    }
+
+    /// Updates the cursor without waiting for a mouse move, if the pointer is over the popup.
+    fn refresh_popup_cursor(popup: HWND) {
+        // SAFETY: Hit-tests a screen point.
+        if pointer_position().is_some_and(|at| unsafe { WindowFromPoint(at) } == popup) {
+            apply_popup_cursor();
+        }
+    }
+
+    /// Whether Windows is set to animate controls and elements inside windows.
+    #[must_use]
+    pub fn animations_enabled() -> bool {
+        let mut enabled = BOOL(1);
+        // SAFETY: Reads one BOOL setting into a live local.
+        let read = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some(std::ptr::from_mut(&mut enabled).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )
+        };
+        read.is_err() || enabled.as_bool()
     }
 
     static REGISTER_CLASS: Once = Once::new();
@@ -153,6 +275,12 @@ mod win_impl {
             // SAFETY: Reads the calling thread's keyboard state.
             unsafe { GetKeyState(i32::from(vk.0)) < 0 }
         };
+        // Without this the popup would keep whatever cursor the last window left, such as the
+        // hidden one GPUI leaves after a typed F.
+        if msg == WM_SETCURSOR && (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+            apply_popup_cursor();
+            return LRESULT(1);
+        }
         let input = match msg {
             WM_KEYDOWN | WM_SYSKEYDOWN => Some(FullScreenInput::Key {
                 vk: wparam.0 as u16,
@@ -161,7 +289,13 @@ mod win_impl {
                 // Bit 29 of lParam is the context code: set when Alt is down.
                 alt: (lparam.0 >> 29) & 1 == 1 || held(VK_MENU),
             }),
-            WM_MOUSEMOVE if LAST_MOUSE_POS.replace(lparam.0) != lparam.0 => {
+            WM_MOUSEMOVE => {
+                let at = message_position(hwnd, lparam);
+                if !with_pointer(|p| p.moved(at)) {
+                    return LRESULT(0);
+                }
+                // This move's `WM_SETCURSOR` came first, while the cursor was still hidden.
+                apply_popup_cursor();
                 Some(FullScreenInput::MouseMoved(std::time::Instant::now()))
             }
             WM_LBUTTONDOWN => Some(FullScreenInput::Clicked),
@@ -201,6 +335,53 @@ mod win_impl {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect()
+    }
+
+    /// Creates the full screen popup over `rect`, not shown yet.
+    fn create_popup(owner: Option<HWND>, rect: RECT) -> Result<HWND, PlatformError> {
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = rect;
+        let class_w = wide_str(POPUP_CLASS_NAME);
+        // SAFETY: NULL module handle retrieves the current executable HINSTANCE.
+        let hinst = unsafe { GetModuleHandleW(None) }
+            .map_err(|e| PlatformError::Win32(format!("GetModuleHandleW: {e}")))?;
+        REGISTER_POPUP_CLASS.call_once(|| {
+            // SAFETY: Registers the black full screen popup class once per process.
+            unsafe {
+                let wc = WNDCLASSW {
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(popup_wnd_proc),
+                    hInstance: hinst.into(),
+                    hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                    lpszClassName: PCWSTR(class_w.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+            }
+        });
+        let title = wide_str("Shear");
+        // SAFETY: Creates a popup owned by the app window so it shares its taskbar entry.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_POPUP | WS_CLIPCHILDREN,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                owner,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .map_err(|e| PlatformError::Win32(format!("CreateWindowExW(popup): {e}")))
     }
 
     /// Borderless Win32 child HWND hosting `libmpv` D3D11 (`vo=gpu-next`, `--wid`) over a GPUI window.
@@ -300,43 +481,7 @@ mod win_impl {
                 right,
                 bottom,
             } = rc;
-            let class_w = wide_str(POPUP_CLASS_NAME);
-            // SAFETY: NULL module handle retrieves the current executable HINSTANCE.
-            let hinst = unsafe { GetModuleHandleW(None) }
-                .map_err(|e| PlatformError::Win32(format!("GetModuleHandleW: {e}")))?;
-            REGISTER_POPUP_CLASS.call_once(|| {
-                // SAFETY: Registers the black full screen popup class once per process.
-                unsafe {
-                    let wc = WNDCLASSW {
-                        style: CS_DBLCLKS,
-                        lpfnWndProc: Some(popup_wnd_proc),
-                        hInstance: hinst.into(),
-                        hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-                        lpszClassName: PCWSTR(class_w.as_ptr()),
-                        ..Default::default()
-                    };
-                    RegisterClassW(&wc);
-                }
-            });
-            let title = wide_str("Shear");
-            // SAFETY: Creates a popup owned by the app window so it shares its taskbar entry.
-            let popup = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    PCWSTR(class_w.as_ptr()),
-                    PCWSTR(title.as_ptr()),
-                    WS_POPUP | WS_CLIPCHILDREN,
-                    left,
-                    top,
-                    right - left,
-                    bottom - top,
-                    Some(self.parent),
-                    None,
-                    Some(hinst.into()),
-                    None,
-                )
-            }
-            .map_err(|e| PlatformError::Win32(format!("CreateWindowExW(popup): {e}")))?;
+            let popup = create_popup(Some(self.parent), rc)?;
             POPUP_INPUT.with_borrow_mut(Vec::clear);
             // SAFETY: Reparents our live child into the popup. It stays disabled, so mouse input
             // reaches the popup, and the popup takes the keyboard. A failed reparent leaves the
@@ -360,12 +505,14 @@ mod win_impl {
                 let _ = SetFocus(Some(popup));
             }
             self.popup.set(Some(popup));
+            self.show_cursor();
             Ok(())
         }
 
         /// Returns the video to the app window. The caller lays it out in the stage again.
         /// On failure the video stays visible in the popup, still full screen.
         pub fn exit_full_screen(&self) -> Result<(), PlatformError> {
+            self.show_cursor();
             let Some(popup) = self.popup.take() else {
                 return Ok(());
             };
@@ -440,6 +587,26 @@ mod win_impl {
                     let _ = SetForegroundWindow(popup);
                     let _ = SetFocus(Some(popup));
                 }
+            }
+        }
+
+        /// Hides the cursor over the full screen video until the pointer really moves.
+        pub fn hide_cursor(&self) {
+            let Some(popup) = self.popup.get() else {
+                return;
+            };
+            // SAFETY: Reads our live popup's DPI.
+            let reveal_px =
+                super::physical_px(super::REVEAL_DISTANCE, unsafe { GetDpiForWindow(popup) });
+            with_pointer(|p| p.hide(pointer_position().map(|at| (at.x, at.y)), reveal_px));
+            refresh_popup_cursor(popup);
+        }
+
+        /// Shows the arrow over the full screen video.
+        pub fn show_cursor(&self) {
+            with_pointer(|p| p.show(pointer_position().map(|at| (at.x, at.y))));
+            if let Some(popup) = self.popup.get() {
+                refresh_popup_cursor(popup);
             }
         }
 
@@ -598,6 +765,13 @@ mod win_impl {
                     return LRESULT(HTTRANSPARENT as isize);
                 }
             }
+            // While the bar fades out, jitter over it must not bring it back.
+            WM_MOUSEMOVE => {
+                let at = message_position(hwnd, lparam);
+                if !with_pointer(|p| p.moved(at) || !p.is_hidden()) {
+                    return LRESULT(0);
+                }
+            }
             // A DPI change or any resize (GPUI re-laying out the band, say) moves the window
             // in logical pixels; dock it back to the monitor's bottom edge afterwards.
             WM_DPICHANGED | WM_WINDOWPOSCHANGED => {
@@ -677,16 +851,104 @@ mod win_impl {
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursor, HCURSOR, IDC_HAND, SendMessageW};
+
+        use super::*;
+
+        fn popup() -> HWND {
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            };
+            create_popup(None, rect).expect("the popup is created, never shown")
+        }
+
+        fn arrow() -> HCURSOR {
+            // SAFETY: Loads a shared system cursor.
+            unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap()
+        }
+
+        fn cursor() -> HCURSOR {
+            // SAFETY: Reads this thread's cursor.
+            unsafe { GetCursor() }
+        }
+
+        /// What Windows sends for one mouse move, in its order.
+        fn move_over(popup: HWND, x: i32, y: i32) {
+            let set_cursor = LPARAM((HTCLIENT | (WM_MOUSEMOVE << 16)) as isize);
+            let at = LPARAM(((y << 16) | (x & 0xFFFF)) as isize);
+            // SAFETY: Sends messages to a live window on this thread.
+            unsafe {
+                SendMessageW(
+                    popup,
+                    WM_SETCURSOR,
+                    Some(WPARAM(popup.0 as usize)),
+                    Some(set_cursor),
+                );
+                SendMessageW(popup, WM_MOUSEMOVE, None, Some(at));
+            }
+        }
+
+        fn moves() -> usize {
+            POPUP_INPUT.with_borrow_mut(std::mem::take).len()
+        }
+
+        #[test]
+        fn a_move_over_the_video_replaces_the_cursor_another_window_left() {
+            let popup = popup();
+            // SAFETY: Sets this thread's cursor, as GPUI does after a typed key or over a button.
+            let hand = unsafe { LoadCursorW(None, IDC_HAND) }.unwrap();
+            for (step, left_behind) in [None, Some(hand)].into_iter().enumerate() {
+                // SAFETY: As above.
+                unsafe { SetCursor(left_behind) };
+                assert_ne!(cursor(), arrow());
+                move_over(popup, 100 + step as i32, 100);
+                assert_eq!(cursor(), arrow(), "over a leftover {left_behind:?}");
+            }
+            // SAFETY: Destroys the window this test made.
+            unsafe { DestroyWindow(popup) }.unwrap();
+        }
+
+        #[test]
+        fn a_hidden_cursor_returns_with_the_first_real_move() {
+            let popup = popup();
+            move_over(popup, 100, 100);
+            assert_eq!(moves(), 1);
+            with_pointer(|p| p.hide(None, 2));
+
+            for (x, y) in [(100, 100), (102, 98)] {
+                move_over(popup, x, y);
+                assert!(cursor().is_invalid(), "jitter to {x},{y} keeps it hidden");
+                assert_eq!(moves(), 0, "and is no activity");
+            }
+            move_over(popup, 103, 98);
+            assert_eq!(cursor(), arrow(), "slow movement adds up");
+            assert_eq!(moves(), 1);
+            // SAFETY: Destroys the window this test made.
+            unsafe { DestroyWindow(popup) }.unwrap();
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use win_impl::{
-    ChildVideoHost, cursor_over_bottom_strip, pass_mouse_through_above, window_dpi_scale,
+    ChildVideoHost, animations_enabled, cursor_over_bottom_strip, pass_mouse_through_above,
+    window_dpi_scale,
 };
 
 #[cfg(not(windows))]
 pub fn pass_mouse_through_above(_: isize, _: f32) -> bool {
     false
+}
+#[cfg(not(windows))]
+#[must_use]
+pub fn animations_enabled() -> bool {
+    true
 }
 #[cfg(not(windows))]
 #[must_use]
@@ -717,6 +979,8 @@ impl ChildVideoHost {
     }
     pub fn own_overlay(&self, _: isize) {}
     pub fn show_overlay(&self, _: isize, _: bool) {}
+    pub fn hide_cursor(&self) {}
+    pub fn show_cursor(&self) {}
     #[must_use]
     pub fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
         Vec::new()
@@ -726,8 +990,43 @@ impl ChildVideoHost {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameInsets, bottom_docked_window_rect, in_click_through_band, physical_px, redock_rect,
+        FrameInsets, PointerTracker, REVEAL_DISTANCE, bottom_docked_window_rect,
+        in_click_through_band, physical_px, redock_rect,
     };
+
+    #[test]
+    fn only_movement_away_from_the_hide_point_counts_while_hidden() {
+        let mut pointer = PointerTracker::default();
+        assert!(pointer.moved((500, 1400)), "the first position is a move");
+        assert!(
+            !pointer.moved((500, 1400)),
+            "a repeat is Windows, not a hand"
+        );
+        assert!(pointer.moved((501, 1400)), "while visible one pixel counts");
+
+        // The pointer rested somewhere else, such as over the bar, when both hid. Windows then
+        // tells the popup about that position, which it never saw before.
+        pointer.hide(Some((900, 1430)), 2);
+        assert!(!pointer.moved((900, 1430)));
+        for at in [(901, 1430), (902, 1428), (898, 1432)] {
+            assert!(!pointer.moved(at), "{at:?} is within the reveal distance");
+        }
+        assert!(pointer.is_hidden());
+        assert!(pointer.moved((903, 1430)), "3 px from where it hid");
+        assert!(!pointer.is_hidden());
+
+        // Shown again without a move, as pausing does.
+        pointer.hide(Some((10, 10)), 2);
+        pointer.show(Some((10, 10)));
+        assert!(!pointer.moved((10, 10)));
+        assert!(pointer.moved((11, 10)));
+    }
+
+    #[test]
+    fn the_reveal_distance_grows_with_the_display_scale() {
+        let px = |dpi| physical_px(REVEAL_DISTANCE, dpi);
+        assert_eq!([px(96), px(144), px(192)], [2, 3, 4]);
+    }
 
     #[test]
     fn the_bar_client_area_is_flush_with_the_monitor_bottom_at_common_scales() {
