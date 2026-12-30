@@ -15,6 +15,7 @@ path = "src/main.rs"
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 image = { version = "0.25.1", default-features = false }
 raw-window-handle = "0.6"
+serde_json = "1"
 smallvec = "1"
 shear-domain = { path = "../domain" }
 shear-media = { path = "../media" }

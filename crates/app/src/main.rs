@@ -10,6 +10,7 @@ mod state;
 mod theme;
 mod timeline;
 mod ui_kit;
+mod updates;
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering as CmpOrdering;
@@ -114,6 +115,7 @@ use crate::ui_kit::{
     segmented_track_with_pad, selected_segment, sheet_row, toggle, toolbar_divider, tooltip,
     window_caption_controls,
 };
+use crate::updates::{ReleaseSource, UpdateHistory, UpdateNotice, Version, release_source};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InspectorTab {
@@ -4664,6 +4666,9 @@ struct ShearApp {
     prefs_path: PathBuf,
     settings: Settings,
     settings_window: WeakEntity<SettingsWindow>,
+    release_source: ReleaseSource,
+    update_history: UpdateHistory,
+    update_notice: Option<Version>,
     recent_files: Vec<PathBuf>,
     cleared_recent_files: Option<Vec<PathBuf>>,
     recent_files_path: PathBuf,
@@ -4951,6 +4956,9 @@ impl ShearApp {
             prefs_path: default_prefs_path(),
             settings: prefs.settings,
             settings_window: WeakEntity::new_invalid(),
+            release_source: release_source(),
+            update_history: prefs.updates,
+            update_notice: None,
             recent_files,
             cleared_recent_files: None,
             recent_files_path,
@@ -4958,6 +4966,7 @@ impl ShearApp {
         };
         app.refresh_export_dir();
         app.apply_transcode_choices();
+        app.check_for_updates_after_launch(cx);
 
         if let Some(clip) = initial_clip {
             if !extra_initial_clips.is_empty() {
@@ -6136,6 +6145,7 @@ impl ShearApp {
             last_export_dir: self.last_export_dir.clone(),
             settings: self.settings.clone(),
             export: self.export_choices,
+            updates: self.update_history,
         }
         .clamped()
     }
@@ -6164,7 +6174,10 @@ impl ShearApp {
         if self.is_automated_run {
             return;
         }
-        let _ = self.current_prefs().save_to_path(&self.prefs_path);
+        let mut prefs = self.current_prefs();
+        let saved = UserPrefs::load_from_path(&self.prefs_path);
+        prefs.updates = prefs.updates.merged_with_saved(saved.updates);
+        let _ = prefs.save_to_path(&self.prefs_path);
     }
 
     fn record_export_dir(&mut self, outputs: &[PathBuf]) {
@@ -11805,6 +11818,13 @@ impl ShearApp {
             fixed_w += export_w;
             fixed_children += 1;
         }
+        let update_notice = self.update_notice.map(|version| {
+            fixed_children += 1;
+            let room = window.viewport_size().width - fixed_w - px(8.0 * fixed_children as f32);
+            let notice = UpdateNotice::fitted(version, room, theme, window);
+            fixed_w += notice.width;
+            notice
+        });
         let shared_span_w =
             (window.viewport_size().width - fixed_w - px(8.0 * fixed_children as f32))
                 .max(px(32.0));
@@ -12038,6 +12058,7 @@ impl ShearApp {
                         )
                     }),
             )
+            .children(update_notice.map(|notice| self.render_update_notice(theme, &notice, cx)))
             .when(has_context, |bar| {
                 bar.child(
                     icon_button("btn-undo", theme, Glyph::Undo, false, !can_undo)

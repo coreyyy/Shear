@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, AnyWindowHandle, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, Pixels,
-    Render, ScrollHandle, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowControlArea, WindowOptions, div, point, prelude::*, px, size, transparent_black,
+    AnyElement, AnyWindowHandle, Bounds, Context, Div, ElementId, FocusHandle, FontWeight,
+    KeyDownEvent, Pixels, Render, ScrollHandle, Stateful, Subscription, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions, div, point, prelude::*, px,
+    size, transparent_black,
 };
 use shear_win_platform::PlatformError;
 use shear_win_platform::dialogs::{choose_folder_dialog, reveal_in_explorer};
@@ -18,6 +19,7 @@ use crate::ui_kit::{
     ButtonStyle, SHEET_COL_GAP, SegChoice, button, inspector_scroll_chrome, kbd, labeled_row,
     nav_tab, section_label, segmented_choice, toggle, tooltip, window_close_button,
 };
+use crate::updates::{CheckError, CheckResult, Version};
 use crate::{
     ShearApp, TextSpec, apply_window_icon, diagnostics, extract_win32_hwnd, file_display_name,
     fit_tail_path_to_width, keep_frame_in_theme, run_on_sta_thread,
@@ -196,6 +198,37 @@ struct FooterStatus {
     is_error: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateStatus {
+    NotAsked,
+    Checking,
+    UpToDate,
+    Available(Version),
+    Failed(CheckError),
+}
+
+impl From<CheckResult> for UpdateStatus {
+    fn from(result: CheckResult) -> Self {
+        match result {
+            Ok(latest) if latest > Version::CURRENT => Self::Available(latest),
+            Ok(_) => Self::UpToDate,
+            Err(err) => Self::Failed(err),
+        }
+    }
+}
+
+impl UpdateStatus {
+    fn line(self) -> String {
+        match self {
+            Self::NotAsked => "Asks GitHub for the latest version".to_owned(),
+            Self::Checking => "Checking…".to_owned(),
+            Self::UpToDate => "Shear is up to date".to_owned(),
+            Self::Available(latest) => format!("Version {latest} is available"),
+            Self::Failed(err) => err.to_string(),
+        }
+    }
+}
+
 pub struct SettingsWindow {
     app: WeakEntity<ShearApp>,
     app_window: AnyWindowHandle,
@@ -205,6 +238,7 @@ pub struct SettingsWindow {
     tab: SettingsTab,
     shortcuts_scroll: ScrollHandle,
     choosing_folder: bool,
+    update_status: UpdateStatus,
     status: Option<FooterStatus>,
 }
 
@@ -243,6 +277,9 @@ impl ShearApp {
         }
 
         let app = cx.weak_entity();
+        let update_status = self
+            .update_notice
+            .map_or(UpdateStatus::NotAsked, UpdateStatus::Available);
         let settings = cx.new(|cx| SettingsWindow {
             app,
             app_window: window.window_handle(),
@@ -252,6 +289,7 @@ impl ShearApp {
             tab,
             shortcuts_scroll: ScrollHandle::new(),
             choosing_folder: false,
+            update_status,
             status: None,
         });
         self.settings_window = settings.downgrade();
@@ -358,6 +396,28 @@ impl SettingsWindow {
             Ok(None) => {}
             Err(err) => self.set_status(format!("Folder dialog failed: {err}"), true, cx),
         }
+    }
+
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if self.update_status == UpdateStatus::Checking {
+            return;
+        }
+        let Ok(check) = self
+            .app
+            .update(cx, |app, cx| app.ask_for_latest_release(cx))
+        else {
+            return;
+        };
+        self.update_status = UpdateStatus::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_status = result.into();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -493,9 +553,96 @@ impl SettingsWindow {
                     .when_some(fixed_folder(settings), |el, dir| {
                         el.child(self.render_fixed_folder(theme, window, dir, folder_missing, cx))
                     })
-                    .child(render_strip_metadata(theme, settings.strip_metadata, cx)),
+                    .child(switch_row(
+                        "settings-strip-row",
+                        theme,
+                        "Always strip metadata & GPS",
+                        settings.strip_metadata,
+                        cx,
+                        |s| s.strip_metadata = !s.strip_metadata,
+                    )),
+            )
+            .child(
+                section("Updates")
+                    .child(row("Version", self.render_version(theme, cx)))
+                    .child(self.render_update_status(theme))
+                    .child(switch_row(
+                        "settings-updates-row",
+                        theme,
+                        "Check automatically, at most once a day",
+                        settings.check_for_updates,
+                        cx,
+                        |s| s.check_for_updates = !s.check_for_updates,
+                    )),
             )
             .into_any_element()
+    }
+
+    fn render_version(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let small =
+            |button: Stateful<Div>| button.h(px(24.0)).px(px(8.0)).text_size(px(Theme::TEXT_SM));
+        // Stays a button while it waits, so the keyboard focus stays on it.
+        let checking = self.update_status == UpdateStatus::Checking;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(Theme::TEXT_SM))
+                    .text_color(theme.text)
+                    .child(Version::CURRENT.to_string()),
+            )
+            .when_some(self.newer_version(), |el, latest| {
+                el.child(
+                    small(button(
+                        "update-open",
+                        theme,
+                        "View release",
+                        ButtonStyle::Prominent,
+                    ))
+                    .debug_selector(|| "update-open".into())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&latest.release_url()))),
+                )
+            })
+            .child(
+                small(button(
+                    "update-check",
+                    theme,
+                    "Check for updates",
+                    ButtonStyle::Secondary,
+                ))
+                .debug_selector(|| "update-check".into())
+                .when(checking, |el| el.opacity(0.55))
+                .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx))),
+            )
+    }
+
+    fn newer_version(&self) -> Option<Version> {
+        match self.update_status {
+            UpdateStatus::Available(latest) => Some(latest),
+            _ => None,
+        }
+    }
+
+    fn render_update_status(&self, theme: &Theme) -> impl IntoElement {
+        let line = self.update_status.line();
+        let selector = format!("update-status:{line}");
+        div()
+            .debug_selector(move || selector.clone())
+            .pl(px(LABEL_WIDTH + SHEET_COL_GAP))
+            .pb(px(4.0))
+            .whitespace_nowrap()
+            .text_size(px(Theme::TEXT_SM))
+            .text_color(match self.update_status {
+                UpdateStatus::NotAsked => theme.text_faint,
+                UpdateStatus::Checking => theme.text_muted,
+                UpdateStatus::UpToDate => theme.success_muted,
+                UpdateStatus::Available(_) => theme.text,
+                UpdateStatus::Failed(_) => theme.danger_muted,
+            })
+            .child(line)
     }
 
     fn render_fixed_folder(
@@ -674,7 +821,7 @@ impl SettingsWindow {
                     .text_size(px(Theme::TEXT_XS))
                     .line_height(px(14.0))
                     .text_color(theme.text_faint)
-                    .child(format!("Shear v{} (offline)", diagnostics::app_version()))
+                    .child(format!("Shear v{}", diagnostics::app_version()))
                     .when_some(self.status.as_ref(), |el, status| {
                         let line = status.line.clone();
                         el.child(
@@ -715,16 +862,19 @@ fn fixed_folder(settings: &Settings) -> Option<&Path> {
     }
 }
 
-fn render_strip_metadata(
+fn switch_row(
+    id: &'static str,
     theme: &Theme,
+    label: &'static str,
     on: bool,
     cx: &mut Context<SettingsWindow>,
+    flip: fn(&mut Settings),
 ) -> impl IntoElement {
     let focus_ring = theme.focus_ring_shadows();
     let (hover_bg, press_bg) = (theme.element_hover, theme.element_active);
     div()
-        .id("settings-strip-row")
-        .debug_selector(|| "settings-strip-row".into())
+        .id(id)
+        .debug_selector(move || id.into())
         .mx(px(-4.0))
         .h(px(ROW_HEIGHT))
         .px(px(4.0))
@@ -739,16 +889,14 @@ fn render_strip_metadata(
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(press_bg))
         .focus_visible(move |s| s.shadow(focus_ring.clone()))
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.change(cx, |s| s.strip_metadata = !s.strip_metadata);
-        }))
+        .on_click(cx.listener(move |this, _, _, cx| this.change(cx, flip)))
         .child(
             div()
                 .text_size(px(Theme::TEXT_SM))
                 .text_color(theme.text_muted)
-                .child("Always strip metadata & GPS"),
+                .child(label),
         )
-        .child(toggle("settings-strip", theme, on, false).tab_stop(false))
+        .child(toggle((ElementId::from(id), "toggle"), theme, on, false).tab_stop(false))
 }
 
 impl Render for SettingsWindow {
@@ -1279,6 +1427,105 @@ mod tests {
         assert!(settings(&app, cx).strip_metadata);
         press(&mut window, "shift-tab shift-tab shift-tab enter");
         assert_eq!(settings(&app, cx).export_folder, ExportFolder::LastUsed);
+
+        let requests = crate::updates::tests::answer_with(&app, cx, Ok(Version::CURRENT));
+        press(&mut window, "tab tab tab tab enter");
+        assert_eq!(requests.count(), 1);
+        press(&mut window, "enter");
+        assert_eq!(requests.count(), 2, "the button keeps the focus");
+        press(&mut window, "tab space");
+        assert!(settings(&app, cx).check_for_updates);
+    }
+
+    #[gpui::test]
+    fn the_button_reports_every_outcome_in_place(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let mut window = open(&app, SettingsTab::General, cx);
+        let shows = |cx: &mut VisualTestContext, line: &str| {
+            let selector: &'static str = format!("update-status:{line}").leak();
+            cx.debug_bounds(selector)
+        };
+        assert!(shows(&mut window, "Asks GitHub for the latest version").is_some());
+        let button = window.debug_bounds("update-check").unwrap();
+        let switch = window.debug_bounds("settings-updates-row").unwrap();
+
+        let newer = Version::parse("999.10.2").unwrap();
+        let older = Version::parse("0.0.1").unwrap();
+        for (result, line) in [
+            (Ok(Version::CURRENT), "Shear is up to date"),
+            (Ok(older), "Shear is up to date"),
+            (Ok(newer), "Version 999.10.2 is available"),
+            (
+                Err(CheckError::Unreachable),
+                "Couldn't check: GitHub can't be reached",
+            ),
+            (
+                Err(CheckError::Status(403)),
+                "Couldn't check: GitHub returned error 403",
+            ),
+            (
+                Err(CheckError::UnexpectedAnswer),
+                "Couldn't check: unexpected answer from GitHub",
+            ),
+        ] {
+            let requests = crate::updates::tests::answer_with(&app, cx, result);
+            click(&mut window, "update-check");
+            assert_eq!(requests.count(), 1, "{line}");
+            let shown = shows(&mut window, line).unwrap_or_else(|| panic!("{line} is not shown"));
+            assert!(shown.right() <= px(WINDOW_WIDTH - PAD_X), "{line} is cut");
+            assert_eq!(
+                window.debug_bounds("update-open").is_some(),
+                result == Ok(newer),
+                "{line}"
+            );
+            assert_eq!(window.debug_bounds("update-check"), Some(button), "{line}");
+            assert_eq!(window.debug_bounds("settings-updates-row"), Some(switch));
+        }
+        assert!(app.read_with(cx, |app, _| app.update_notice.is_none()));
+    }
+
+    #[gpui::test]
+    fn one_click_asks_once_and_says_it_is_checking(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let mut window = open(&app, SettingsTab::General, cx);
+        let requests = crate::updates::tests::answer_with(&app, cx, Ok(Version::CURRENT));
+        view(&app, cx).update(cx, |view, cx| {
+            view.update_status = UpdateStatus::Checking;
+            cx.notify();
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("update-status:Checking…").is_some());
+        click(&mut window, "update-check");
+        assert_eq!(requests.count(), 0, "a check is already running");
+    }
+
+    #[gpui::test]
+    fn an_available_version_opens_its_page(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        app.update(cx, |app, _| app.update_notice = Version::parse("999.0.0"));
+        let mut window = open(&app, SettingsTab::General, cx);
+        let shown = window.debug_bounds("update-status:Version 999.0.0 is available");
+        assert!(shown.is_some(), "Settings know what the notice says");
+        assert_eq!(cx.opened_url(), None);
+        click(&mut window, "update-open");
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some("https://github.com/coreyyy/Shear/releases/tag/v999.0.0")
+        );
+    }
+
+    #[gpui::test]
+    fn every_general_setting_fits_above_the_footer(cx: &mut TestAppContext) {
+        let (app, cx) = test_editor(cx);
+        let mut window = open(&app, SettingsTab::General, cx);
+        view(&app, cx).update(cx, |view, cx| {
+            view.folder_picked(Ok(Some(r"X:\no\such\folder".into())), cx);
+        });
+        window.run_until_parked();
+        assert!(window.debug_bounds("settings-folder-missing").is_some());
+        let last = window.debug_bounds("settings-updates-row").unwrap();
+        let footer = window.debug_bounds("settings-footer").unwrap();
+        assert!(last.bottom() <= footer.top(), "{last:?} under {footer:?}");
     }
 
     #[gpui::test]
@@ -1294,6 +1541,7 @@ mod tests {
         click(&mut window, "set-theme-1");
         click(&mut window, "set-jump-2");
         click(&mut window, "settings-strip-row");
+        click(&mut window, "settings-updates-row");
         click(&mut window, "set-folder-1");
         let saved = UserPrefs::load_from_path(&file);
         assert_eq!(
@@ -1303,6 +1551,7 @@ mod tests {
                 export_folder: ExportFolder::NextToSource,
                 strip_metadata: true,
                 jump_step: JumpStep::Ten,
+                check_for_updates: true,
             }
         );
 
