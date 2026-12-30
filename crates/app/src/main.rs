@@ -66,7 +66,8 @@ use shear_media::verify::verify_staged_file;
 use shear_media::waveform_worker::{WaveformChunk, WaveformWorker};
 use shear_win_platform::PlatformError;
 use shear_win_platform::child_hwnd::{
-    ChildVideoHost, FullScreenInput, cursor_over_bottom_strip, pass_mouse_through_above,
+    ChildVideoHost, FullScreenInput, animations_enabled, cursor_over_bottom_strip,
+    pass_mouse_through_above,
 };
 use shear_win_platform::clipboard::copy_files_to_clipboard;
 use shear_win_platform::commit::{
@@ -409,8 +410,23 @@ fn escape_action(
 /// Crop nudges closer together than this are one undo step.
 const NUDGE_RUN_GAP: Duration = Duration::from_secs(1);
 
-/// Mouse idle time after which the full screen player bar hides.
+/// Mouse idle time after which the full screen player bar and cursor hide.
 const PLAYER_BAR_IDLE: Duration = Duration::from_secs(2);
+
+/// How long the player bar takes to fade out.
+const PLAYER_BAR_FADE: Duration = Duration::from_millis(200);
+
+/// How long the faded bar's window stays before it is hidden, so its last frame is an empty one.
+const PLAYER_BAR_FADE_SETTLE: Duration = Duration::from_millis(50);
+
+/// The full screen player bar and cursor, which show and hide together. The cursor is hidden in
+/// both `FadingOut` and `Hidden`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullScreenControls {
+    Shown,
+    FadingOut { since: Instant },
+    Hidden,
+}
 
 /// The video shown full screen in its own popup, with the GPUI player bar over its bottom edge.
 struct FullScreenPlayer {
@@ -419,7 +435,7 @@ struct FullScreenPlayer {
     /// The bar's native window, hidden for real when idle so it neither shows nor takes clicks.
     bar_hwnd: isize,
     last_activity: Instant,
-    bar_visible: bool,
+    controls: FullScreenControls,
     /// Why the video could not go back to the stage, shown in the bar until it can.
     restore_error: Option<String>,
     /// Whether the bar has been told about `restore_error`, which is set without a `cx`.
@@ -456,6 +472,9 @@ trait VideoSurface {
     fn drain_full_screen_input(&self) -> Vec<FullScreenInput>;
     fn own_overlay(&self, overlay_hwnd: isize);
     fn show_overlay(&self, overlay_hwnd: isize, visible: bool);
+    fn show_cursor(&self);
+    fn hide_cursor(&self);
+    fn animations_enabled(&self) -> bool;
 }
 
 impl VideoSurface for ChildVideoHost {
@@ -474,6 +493,15 @@ impl VideoSurface for ChildVideoHost {
     fn show_overlay(&self, overlay_hwnd: isize, visible: bool) {
         ChildVideoHost::show_overlay(self, overlay_hwnd, visible);
     }
+    fn show_cursor(&self) {
+        ChildVideoHost::show_cursor(self);
+    }
+    fn hide_cursor(&self) {
+        ChildVideoHost::hide_cursor(self);
+    }
+    fn animations_enabled(&self) -> bool {
+        animations_enabled()
+    }
 }
 
 /// Stands in for the native host in tests, which have no Win32 window to reparent into.
@@ -482,6 +510,8 @@ impl VideoSurface for ChildVideoHost {
 struct TestVideoSurface {
     in_popup: Cell<bool>,
     fail_restore: Cell<bool>,
+    cursor_hidden: Cell<bool>,
+    animations: Cell<bool>,
 }
 
 #[cfg(test)]
@@ -497,6 +527,7 @@ impl VideoSurface for TestVideoSurface {
             ));
         }
         self.in_popup.set(false);
+        self.cursor_hidden.set(false);
         Ok(())
     }
     fn drain_full_screen_input(&self) -> Vec<FullScreenInput> {
@@ -504,6 +535,15 @@ impl VideoSurface for TestVideoSurface {
     }
     fn own_overlay(&self, _: isize) {}
     fn show_overlay(&self, _: isize, _: bool) {}
+    fn show_cursor(&self) {
+        self.cursor_hidden.set(false);
+    }
+    fn hide_cursor(&self) {
+        self.cursor_hidden.set(true);
+    }
+    fn animations_enabled(&self) -> bool {
+        self.animations.get()
+    }
 }
 
 /// How much of the visible timeline Alt+Left and Alt+Right cross.
@@ -5067,7 +5107,7 @@ impl ShearApp {
             bar: None,
             bar_hwnd: 0,
             last_activity: Instant::now(),
-            bar_visible: true,
+            controls: FullScreenControls::Shown,
             restore_error: None,
             restore_error_shown: false,
             bar_hovered: false,
@@ -5246,19 +5286,28 @@ impl ShearApp {
             return;
         };
         full_screen.last_activity = Instant::now();
-        if full_screen.bar_visible {
+        if full_screen.controls == FullScreenControls::Shown {
             return;
         }
-        full_screen.bar_visible = true;
+        full_screen.controls = FullScreenControls::Shown;
         let bar_hwnd = full_screen.bar_hwnd;
         if let Some(surface) = self.video_surface() {
+            surface.show_cursor();
             surface.show_overlay(bar_hwnd, true);
         }
         cx.notify();
     }
 
-    fn player_bar_visible(&self) -> bool {
-        self.full_screen.as_ref().is_some_and(|f| f.bar_visible)
+    /// How opaque the player bar is now, or `None` once it is hidden.
+    fn player_bar_opacity(&self) -> Option<f32> {
+        match self.full_screen.as_ref()?.controls {
+            FullScreenControls::Shown => Some(1.0),
+            FullScreenControls::FadingOut { since } => {
+                let gone = since.elapsed().as_secs_f32() / PLAYER_BAR_FADE.as_secs_f32();
+                Some((1.0 - gone).max(0.0))
+            }
+            FullScreenControls::Hidden => None,
+        }
     }
 
     fn set_player_bar_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
@@ -5267,6 +5316,10 @@ impl ShearApp {
             full_screen.bar_hover_at = Some(Instant::now());
             if !hovered {
                 full_screen.seek_hover = None;
+                // Hiding the bar also ends its hover, which must not bring it back.
+                if full_screen.controls != FullScreenControls::Shown {
+                    return;
+                }
             }
         }
         self.note_full_screen_activity(cx);
@@ -5407,7 +5460,7 @@ impl ShearApp {
     }
 
     /// Applies input from the native popup, closes full screen once the video is gone, and
-    /// hides the player bar after the mouse goes idle.
+    /// hides the player bar and the cursor after the mouse goes idle.
     fn poll_full_screen(&mut self, cx: &mut Context<Self>) {
         self.close_stale_player_bar(cx);
         if self.full_screen.is_none() {
@@ -5450,18 +5503,58 @@ impl ShearApp {
             full_screen.restore_error_shown = true;
             cx.notify();
         }
-        let visible = self.is_paused
-            || full_screen.bar_hovered
-            || full_screen.last_activity.elapsed() < PLAYER_BAR_IDLE
+        let shown = full_screen.controls == FullScreenControls::Shown;
+        let held = self.is_paused
+            || (shown && full_screen.bar_hovered)
             || full_screen.restore_error.is_some()
-            || matches!(self.drag_mode, Some(TimelineDrag::Scrub(_)));
-        if visible != full_screen.bar_visible {
-            full_screen.bar_visible = visible;
-            let bar_hwnd = full_screen.bar_hwnd;
-            if let Some(surface) = self.video_surface() {
-                surface.show_overlay(bar_hwnd, visible);
+            || self.modal_busy
+            || matches!(
+                self.drag_mode,
+                Some(TimelineDrag::Scrub(_) | TimelineDrag::Volume { .. })
+            );
+        if held {
+            // The idle time runs from the end of whatever held the controls.
+            self.note_full_screen_activity(cx);
+            return;
+        }
+        match full_screen.controls {
+            FullScreenControls::Shown if full_screen.last_activity.elapsed() >= PLAYER_BAR_IDLE => {
+                let fades = self
+                    .video_surface()
+                    .is_some_and(VideoSurface::animations_enabled);
+                if let Some(surface) = self.video_surface() {
+                    surface.hide_cursor();
+                }
+                if fades {
+                    self.set_full_screen_controls(FullScreenControls::FadingOut {
+                        since: Instant::now(),
+                    });
+                } else {
+                    self.hide_player_bar();
+                }
+                cx.notify();
             }
-            cx.notify();
+            FullScreenControls::FadingOut { since } => {
+                if since.elapsed() >= PLAYER_BAR_FADE + PLAYER_BAR_FADE_SETTLE {
+                    self.hide_player_bar();
+                }
+                cx.notify();
+            }
+            FullScreenControls::Shown | FullScreenControls::Hidden => {}
+        }
+    }
+
+    fn set_full_screen_controls(&mut self, controls: FullScreenControls) {
+        if let Some(full_screen) = &mut self.full_screen {
+            full_screen.controls = controls;
+        }
+    }
+
+    fn hide_player_bar(&mut self) {
+        self.set_full_screen_controls(FullScreenControls::Hidden);
+        let bar_hwnd = self.full_screen.as_ref().map_or(0, |f| f.bar_hwnd);
+        if let Some(surface) = self.video_surface() {
+            surface.show_overlay(bar_hwnd, false);
         }
     }
 
@@ -36861,6 +36954,185 @@ mod tests {
             a.poll_full_screen(cx);
         });
         assert!(shown(&mut bar), "pausing brings it back");
+    }
+
+    /// Runs one poll tick as if `idle` had passed since the last activity or fade start.
+    fn full_screen_tick_after(
+        app: &gpui::Entity<ShearApp>,
+        cx: &mut gpui::VisualTestContext,
+        idle: Duration,
+    ) {
+        app.update(cx, |a, cx| {
+            let full_screen = a.full_screen.as_mut().unwrap();
+            full_screen.last_activity -= idle;
+            if let FullScreenControls::FadingOut { since } = &mut full_screen.controls {
+                *since -= idle;
+            }
+            a.poll_full_screen(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// Whether the cursor and the player bar are up. They must always agree.
+    fn full_screen_controls_are_up(
+        app: &gpui::Entity<ShearApp>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> bool {
+        let cursor = app.read_with(cx, |a, _| {
+            !a.test_video_surface.as_ref().unwrap().cursor_hidden.get()
+        });
+        let bar = bar_context(app, cx).debug_bounds("player-bar").is_some();
+        assert_eq!(cursor, bar, "the cursor and the bar show and hide together");
+        bar
+    }
+
+    #[gpui::test]
+    fn the_cursor_and_player_bar_hide_together_unless_something_holds_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let long = PLAYER_BAR_IDLE * 3;
+        assert!(full_screen_controls_are_up(&app, cx), "up on entering");
+
+        let volume = TimelineDrag::Volume {
+            pre_volume: 1.0,
+            pre_muted: false,
+        };
+        let scrub = app.read_with(cx, |a, _| TimelineDrag::Scrub(a.drag_origin()));
+        type Hold = Box<dyn Fn(&mut ShearApp, bool)>;
+        let holds: [(&str, Hold); 5] = [
+            ("paused", Box::new(|a, on| a.is_paused = on)),
+            (
+                "pointer over the bar",
+                Box::new(|a, on| a.full_screen.as_mut().unwrap().bar_hovered = on),
+            ),
+            (
+                "seek drag",
+                Box::new(move |a, on| a.drag_mode = on.then_some(scrub)),
+            ),
+            (
+                "volume drag",
+                Box::new(move |a, on| a.drag_mode = on.then_some(volume)),
+            ),
+            ("menu open", Box::new(|a, on| a.modal_busy = on)),
+        ];
+        for (name, hold) in holds {
+            app.update(cx, |a, cx| {
+                a.is_paused = false;
+                a.note_full_screen_activity(cx);
+                hold(a, true);
+            });
+            full_screen_tick_after(&app, cx, long);
+            assert!(full_screen_controls_are_up(&app, cx), "{name} holds them");
+            // The idle time starts over once the hold ends.
+            app.update(cx, |a, _| hold(a, false));
+            full_screen_tick_after(&app, cx, PLAYER_BAR_IDLE / 2);
+            assert!(full_screen_controls_are_up(&app, cx), "just after {name}");
+            full_screen_tick_after(&app, cx, PLAYER_BAR_IDLE);
+            assert!(!full_screen_controls_are_up(&app, cx), "idle after {name}");
+        }
+
+        // A key that shows nothing today still shows nothing.
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::plain_key(0x27), cx)
+        });
+        full_screen_tick_after(&app, cx, Duration::ZERO);
+        assert!(!full_screen_controls_are_up(&app, cx));
+
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::MouseMoved(Instant::now()), cx)
+        });
+        cx.run_until_parked();
+        assert!(full_screen_controls_are_up(&app, cx), "a move shows both");
+
+        full_screen_tick_after(&app, cx, long);
+        assert!(!full_screen_controls_are_up(&app, cx));
+        app.update(cx, |a, _| a.is_paused = true);
+        full_screen_tick_after(&app, cx, Duration::ZERO);
+        assert!(full_screen_controls_are_up(&app, cx), "pausing shows both");
+    }
+
+    #[gpui::test]
+    fn the_player_bar_fades_out_and_returns_at_once(cx: &mut gpui::TestAppContext) {
+        let (app, cx) = full_screen_editor_with_edit(cx);
+        let opacity =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.player_bar_opacity());
+        let cursor_hidden = |cx: &gpui::VisualTestContext| {
+            app.read_with(cx, |a, _| {
+                a.test_video_surface.as_ref().unwrap().cursor_hidden.get()
+            })
+        };
+        let start_fade = |cx: &mut gpui::VisualTestContext| {
+            app.update(cx, |a, _| {
+                a.is_paused = false;
+                a.test_video_surface.as_ref().unwrap().animations.set(true);
+            });
+            full_screen_tick_after(&app, cx, PLAYER_BAR_IDLE);
+            assert!(cursor_hidden(cx), "the cursor goes as the fade starts");
+            full_screen_tick_after(&app, cx, PLAYER_BAR_FADE / 2);
+            let half = opacity(cx).expect("the bar is still there halfway");
+            assert!(half > 0.0 && half <= 0.5, "got {half}");
+        };
+
+        start_fade(cx);
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::MouseMoved(Instant::now()), cx)
+        });
+        assert_eq!(opacity(cx), Some(1.0), "a move cancels the fade");
+        assert!(!cursor_hidden(cx));
+
+        // A press on the fading bar brings it back and still reaches the control under it.
+        start_fade(cx);
+        let mut bar = bar_context(&app, cx);
+        let play = bar.debug_bounds("player-bar-play").unwrap().center();
+        let toggles =
+            |cx: &gpui::VisualTestContext| app.read_with(cx, |a, _| a.play_toggle_requests);
+        let before = toggles(&bar);
+        bar.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: play,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        assert_eq!(opacity(&bar), Some(1.0), "a press cancels the fade");
+        assert!(!cursor_hidden(&bar));
+        bar.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: play,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        });
+        assert_eq!(
+            toggles(&bar),
+            before + 1,
+            "and the click still plays or pauses"
+        );
+
+        // The pointer leaves the bar, since resting on it holds it.
+        bar.simulate_mouse_move(point(px(10.0), px(10.0)), None, Default::default());
+        bar.run_until_parked();
+
+        // Left alone, the bar turns fully transparent before its window goes.
+        start_fade(cx);
+        full_screen_tick_after(&app, cx, PLAYER_BAR_FADE / 2);
+        assert_eq!(opacity(cx), Some(0.0));
+        full_screen_tick_after(&app, cx, PLAYER_BAR_FADE_SETTLE);
+        assert_eq!(opacity(cx), None);
+        assert!(cursor_hidden(cx));
+
+        // Leaving mid-fade restores the cursor, and the next entry starts fully shown.
+        app.update(cx, |a, cx| a.note_full_screen_activity(cx));
+        start_fade(cx);
+        app.update(cx, |a, cx| {
+            a.apply_full_screen_input(FullScreenInput::plain_key(0x1B), cx)
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |a, _| a.full_screen.is_none()));
+        assert!(!cursor_hidden(cx), "the cursor is back after leaving");
+        cx.simulate_keystrokes("f");
+        cx.run_until_parked();
+        assert_eq!(opacity(cx), Some(1.0));
     }
 
     #[gpui::test]
