@@ -4508,7 +4508,7 @@ dependencies = [
 
 [[package]]
 name = "shear"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4526,7 +4526,7 @@ dependencies = [
 
 [[package]]
 name = "shear-domain"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "tempfile",
  "windows 0.62.2",
@@ -4534,11 +4534,11 @@ dependencies = [
 
 [[package]]
 name = "shear-lgpl-verify"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "shear-media"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "shear-domain",
  "shear-media-sys",
@@ -4547,11 +4547,11 @@ dependencies = [
 
 [[package]]
 name = "shear-media-sys"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "shear-shell-ext"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -4559,7 +4559,7 @@ dependencies = [
 
 [[package]]
 name = "shear-win-platform"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "shear-domain",
  "windows 0.62.2",
